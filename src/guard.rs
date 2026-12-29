@@ -1,0 +1,596 @@
+//! Connection-local read history and test reservations. Never replay output or exit codes.
+use regex::Regex;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+
+const WINDOW: Duration = Duration::from_secs(120);
+const READ_LIMIT: usize = 256;
+
+pub(crate) fn flagged(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_f64() != Some(0.0),
+        Value::String(s) => !s.is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(o) => !o.is_empty(),
+    }
+}
+
+fn reason(a: &Value) -> bool {
+    a["focus_reason"]
+        .as_str()
+        .is_some_and(|s| s.trim().chars().count() >= 3)
+}
+
+fn absolute(cwd: &Path) -> bool {
+    cwd.is_absolute()
+        && !cwd.to_string_lossy().replace('/', "\\").starts_with("\\\\")
+        && !cwd.components().any(|c| c == Component::ParentDir)
+}
+
+#[derive(Debug, Hash, PartialEq, Eq)]
+struct Slice {
+    path: PathBuf,
+    start: u64,
+    end: Option<u64>,
+}
+
+fn identity(a: &Value, f: &Value) -> Option<Slice> {
+    let cwd = Path::new(a["cwd"].as_str()?);
+    let rel = f["path"].as_str()?;
+    if !absolute(cwd)
+        || rel.is_empty()
+        || rel.contains(':')
+        || !Path::new(rel)
+            .components()
+            .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+    {
+        return None;
+    }
+    Some(Slice {
+        path: cwd.join(rel),
+        start: f["start"].as_u64().unwrap_or(1),
+        end: f["end"].as_u64(),
+    })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Stamp(SystemTime, Option<SystemTime>, u64);
+
+fn stamp(path: &Path) -> Option<Stamp> {
+    let meta = path.metadata().ok()?;
+    Some(Stamp(
+        meta.modified().ok()?,
+        meta.created().ok(),
+        meta.len(),
+    ))
+}
+
+struct Record {
+    at: Instant,
+    stamp: Stamp,
+    last_line: Option<u64>,
+}
+
+#[derive(Default)]
+struct Reads {
+    seen: HashMap<Slice, Record>,
+    scope: String,
+    last: Option<Instant>,
+    count: usize,
+}
+
+static READS: LazyLock<Mutex<Reads>> = LazyLock::new(Default::default);
+
+impl Reads {
+    fn repeated(&self, mut key: Slice) -> bool {
+        let record = self.seen.get(&key).or_else(|| {
+            let end = key.end.take()?;
+            self.seen.get(&key).filter(|r| r.last_line == Some(end))
+        });
+        record
+            .is_some_and(|r| r.at.elapsed() < WINDOW && stamp(&key.path).as_ref() == Some(&r.stamp))
+    }
+
+    fn before(&self, a: &Value) -> Result<(), String> {
+        if reason(a)
+            || ["patterns", "paths", "dirs", "inspect"]
+                .iter()
+                .any(|k| flagged(&a[*k]))
+        {
+            return Ok(());
+        }
+        if let Some(files) = a["files"].as_array() {
+            if !files.is_empty()
+                && files
+                    .iter()
+                    .all(|f| identity(a, f).is_some_and(|k| self.repeated(k)))
+            {
+                return Err("This connection already returned these unchanged slices. Reuse the output or supply focus_reason for missing context or independent review.".into());
+            }
+        }
+        Ok(())
+    }
+
+    fn record(&mut self, name: &str, a: &Value, body: &Value) -> Presentation {
+        let mut plan = Presentation::default();
+        let snapshot = name == "edit_snapshot";
+        if body["exit_code"] != 0
+            || flagged(&body["stderr"])
+            || flagged(&body["skipped"])
+            || (snapshot && body["ok"] != true)
+        {
+            return plan;
+        }
+        let now = Instant::now();
+        let cwd = a["cwd"].as_str().unwrap_or_default();
+        if self.scope != cwd || self.last.is_some_and(|t| t.elapsed() > WINDOW) {
+            self.scope = cwd.to_owned();
+            self.seen.clear();
+            self.count = 0;
+        }
+        self.last = Some(now);
+        self.count += 1;
+        let focus = !snapshot && !reason(a);
+        if focus && matches!(self.count, 3 | 6 | 10) {
+            plan.checkpoint = Some(self.count);
+        }
+        let (Some(requests), Some(files)) = (a["files"].as_array(), body["files"].as_array())
+        else {
+            return plan;
+        };
+        if requests.len() != files.len() {
+            return plan;
+        }
+        let mut remaining = 18000;
+        for (index, (req, f)) in requests.iter().zip(files).enumerate() {
+            let (Some(key), Some(text)) = (identity(a, req), f["text"].as_str()) else {
+                continue;
+            };
+            if text.is_empty() || flagged(&f["error"]) || f["exists"] == false {
+                continue;
+            }
+            let file_name = key
+                .path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_lowercase();
+            let directive = matches!(
+                file_name.as_str(),
+                "agents.md" | "claude.md" | "agents.override.md" | "skill.md"
+            );
+            let shown = if focus && key.end.is_none() && !directive {
+                let shown = preview(text, remaining.min(12000));
+                remaining -= shown.chars().count();
+                shown
+            } else {
+                text
+            };
+            let clipped = shown.len() != text.len();
+            if clipped {
+                plan.cuts.push((index, shown.len()));
+            }
+            if shown.is_empty() || flagged(&body["truncated"]) || flagged(&f["truncated"]) {
+                continue;
+            }
+            let Some(stamp) = stamp(&key.path) else {
+                continue;
+            };
+            if self.seen.len() >= READ_LIMIT {
+                self.seen.clear();
+            }
+            let last_line =
+                (!clipped).then(|| key.start.saturating_add(text.lines().count() as u64 - 1));
+            self.seen.insert(
+                key,
+                Record {
+                    at: now,
+                    stamp,
+                    last_line,
+                },
+            );
+        }
+        plan
+    }
+}
+
+fn preview(text: &str, budget: usize) -> &str {
+    let count = text.chars().count();
+    if count <= budget && (count <= 4096 || text.matches('\n').count() <= 280) {
+        return text;
+    }
+    let bytes = text
+        .split_inclusive('\n')
+        .take(160)
+        .map(str::len)
+        .sum::<usize>();
+    let prefix = &text[..bytes];
+    if let Some((index, _)) = prefix.char_indices().nth(budget.min(7200)) {
+        let partial = &prefix[..index];
+        return partial.rfind('\n').map_or(partial, |i| &partial[..=i]);
+    }
+    prefix
+}
+
+// The runtime records the original native result and then presents the corresponding
+// response on the same thread. Only byte offsets and counters survive between hooks.
+#[derive(Default)]
+struct Presentation {
+    checkpoint: Option<usize>,
+    cuts: Vec<(usize, usize)>,
+}
+
+thread_local! {
+    static DISPLAY: Cell<Presentation> = Cell::default();
+    static PENDING: Cell<Option<Ticket>> = const { Cell::new(None) };
+}
+
+pub fn display(name: &str, _a: &Value, body: &mut Value) {
+    if !matches!(name, "read_files" | "inspect_files" | "search_files") {
+        return;
+    }
+    let plan = DISPLAY.with(Cell::take);
+    if let Some(n) = plan.checkpoint {
+        body["read_checkpoint"] = json!(format!("Read {n} on this connection. Proceed if the evidence is sufficient, or focus on the missing context."));
+    }
+    for (i, bytes) in plan.cuts {
+        let f = &mut body["files"][i];
+        if let Some(prefix) = f["text"].as_str().and_then(|s| s.get(..bytes)) {
+            f["text"] = json!(prefix);
+            f["truncated"] = json!(true);
+            body["truncated"] = json!(true);
+            body["focus"] = json!("Preview only. Specify line ranges, search by symbol, or supply focus_reason for the full text.");
+        }
+    }
+}
+
+static CHECK: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?i)\A(?:",
+        r"(?:npm|pnpm|yarn|bun)(?:\.cmd)?\s+(?:run\s+)?(?:test|check|test:unit|test:e2e)",
+        r"|(?:python(?:\.exe)?\s+-m\s+)?pytest|python(?:\.exe)?\s+-m\s+unittest",
+        r"|cargo\s+test|go\s+test|(?:npx\s+(?:--no-install\s+)?)?vitest\s+run|node\s+--test",
+        r"|(?:npx\s+)?playwright\s+test|dotnet\s+test",
+        r"|(?:(?:pwsh|powershell)(?:\.exe)?\s+(?:-(?:NoProfile|NonInteractive|ExecutionPolicy\s+\w+)\s+)*-File\s+)?",
+        r#"["']?(?:\.[\\/])?tools[\\/](?:run_tests|check_project)\.ps1["']?"#,
+        r#"|(?:& )?["']?[\w.:\\ /-]*godot[\w.-]*["']?\s+--headless\s+[\w.:\\ /-]*gut_cmdln\.gd"#,
+        r#")(?:[ \t]+[\w.:=,\\ /@+"'-]+)?\z"#,
+    )).unwrap()
+});
+static FAILURE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?im)^\s*(?:ERROR\b|FAIL(?:ED)?\b|Traceback\b|panic:)").unwrap());
+
+type Key = [u8; 32];
+
+fn project(cwd: &Path) -> Option<PathBuf> {
+    if let Some(root) = std::env::var_os("PWSH_POOL_PROJECT_ROOT").map(PathBuf::from) {
+        if absolute(&root) && cwd.starts_with(&root) {
+            return Some(root);
+        }
+    }
+    if let Some(root) = cwd.ancestors().take(6).find(|d| d.join(".git").exists()) {
+        return Some(root.to_owned());
+    }
+    [
+        "package.json",
+        "pyproject.toml",
+        "Cargo.toml",
+        "go.mod",
+        "project.godot",
+    ]
+    .iter()
+    .any(|f| cwd.join(f).is_file())
+    .then(|| cwd.to_owned())
+}
+
+fn skip(name: &str) -> bool {
+    name.starts_with('.')
+        || matches!(
+            name.to_ascii_lowercase().as_str(),
+            "__pycache__"
+                | "node_modules"
+                | "graphify-out"
+                | "dist"
+                | "target"
+                | "coverage"
+                | "build"
+                | "test-results"
+                | "checks.db"
+                | "checks.db-journal"
+                | "checks.db-wal"
+                | "checks.db-shm"
+                | "auth.json"
+                | "settings_config"
+        )
+}
+
+// A changed, inaccessible or unbounded tree cannot support a success reservation.
+fn fingerprint(cwd: &Path) -> Option<Key> {
+    let deadline = Instant::now() + Duration::from_millis(280);
+    let mut stack = vec![project(cwd)?];
+    let mut count = 0;
+    let mut hash = Sha256::new();
+    while let Some(dir) = stack.pop() {
+        let mut entries = Vec::new();
+        for entry in fs::read_dir(dir).ok()? {
+            count += 1;
+            if count > 28000 || Instant::now() >= deadline {
+                return None;
+            }
+            let entry = entry.ok()?;
+            if !skip(entry.file_name().to_str()?) {
+                entries.push(entry.path());
+            }
+        }
+        entries.sort_unstable();
+        for path in entries {
+            if Instant::now() >= deadline {
+                return None;
+            }
+            let meta = path.symlink_metadata().ok()?;
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                if meta.file_attributes() & 0x400 != 0 {
+                    continue; // reparse point, including junctions
+                }
+            }
+            if meta.is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                stack.push(path);
+            } else {
+                hash.update(path.to_str()?.as_bytes());
+                hash.update(format!(
+                    ":{:?}:{:?}:{}\0",
+                    meta.modified().ok()?,
+                    meta.created().ok(),
+                    meta.len()
+                ));
+            }
+        }
+    }
+    Some(hash.finalize().into())
+}
+
+#[derive(Clone)]
+struct Ticket {
+    key: Key,
+    owner: u64,
+    cwd: PathBuf,
+    signature: Option<Key>,
+}
+
+struct Lease {
+    owner: u64,
+    done: bool,
+    expires: Instant,
+}
+
+#[derive(Default)]
+struct Tests {
+    leases: HashMap<Key, Lease>,
+    jobs: HashMap<String, Ticket>,
+    next: u64,
+}
+
+static TESTS: LazyLock<Mutex<Tests>> = LazyLock::new(Default::default);
+
+impl Tests {
+    fn reserve(&mut self, mut ticket: Ticket, ttl: u64, force: bool) -> Result<Ticket, String> {
+        let now = Instant::now();
+        self.leases.retain(|_, l| l.expires > now);
+        self.jobs
+            .retain(|_, t| self.leases.get(&t.key).is_some_and(|l| l.owner == t.owner));
+        if let Some(lease) = self.leases.get(&ticket.key).filter(|_| !force) {
+            let note = if lease.done {
+                "A previous matching check exited with code 0. Review its output."
+            } else {
+                "A matching check is already running. Wait for its owner."
+            };
+            return Err(format!("{note} This call did not execute. Supply focus_reason if inputs or scope changed or independent verification is needed."));
+        }
+        self.next += 1;
+        ticket.owner = self.next;
+        self.leases.insert(
+            ticket.key,
+            Lease {
+                owner: ticket.owner,
+                done: false,
+                expires: now + Duration::from_secs(ttl),
+            },
+        );
+        Ok(ticket)
+    }
+
+    fn finish(&mut self, ticket: Ticket, job: Option<&str>, running: bool, passed: bool) {
+        let Some(lease) = self.leases.get_mut(&ticket.key) else {
+            return;
+        };
+        if lease.owner != ticket.owner || lease.done || lease.expires <= Instant::now() {
+            return;
+        }
+        if let Some(id) = job {
+            if running {
+                self.jobs.insert(id.to_owned(), ticket);
+                return;
+            }
+            self.jobs.remove(id);
+        }
+        if passed {
+            lease.done = true;
+            lease.expires = Instant::now() + Duration::from_secs(180);
+        } else {
+            self.leases.remove(&ticket.key);
+        }
+    }
+}
+
+fn reserve(name: &str, a: &Value) -> Result<Option<Ticket>, String> {
+    if name == "job" {
+        let tests = TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        return Ok(a["job_id"]
+            .as_str()
+            .and_then(|id| tests.jobs.get(id))
+            .cloned());
+    }
+    let command = a["command"].as_str().unwrap_or_default().trim();
+    let cwd = Path::new(a["cwd"].as_str().unwrap_or_default());
+    if !absolute(cwd) || !CHECK.is_match(command) {
+        return Ok(None);
+    }
+    let signature = fingerprint(cwd);
+    let shell = a["shell"].as_str().unwrap_or("auto");
+    let payload = json!([
+        cwd.to_string_lossy().replace('/', "\\").to_lowercase(),
+        shell,
+        command,
+        signature
+    ]);
+    let key = Sha256::digest(payload.to_string()).into();
+    let ticket = Ticket {
+        key,
+        owner: 0,
+        cwd: cwd.to_owned(),
+        signature,
+    };
+    let default = if name == "start_long" { 120 } else { 10 };
+    let ttl = 15 + a["timeout_s"].as_u64().unwrap_or(default).clamp(10, 3600);
+    TESTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .reserve(ticket, ttl, reason(a))
+        .map(Some)
+}
+
+pub(crate) fn successful(body: &Value) -> bool {
+    body["exit_code"] == 0
+        && body["ok"] != false
+        && body["executed"] != false
+        && ![
+            "running",
+            "error",
+            "cancelled",
+            "timed_out",
+            "truncated",
+            "skipped",
+        ]
+        .iter()
+        .any(|k| flagged(&body[*k]))
+        && !["stderr", "stdout"]
+            .iter()
+            .any(|k| body[*k].as_str().is_some_and(|s| FAILURE.is_match(s)))
+}
+
+pub fn before(name: &str, a: &Value) -> Result<(), String> {
+    match name {
+        "read_files" | "inspect_files" => {
+            READS.lock().unwrap_or_else(|e| e.into_inner()).before(a)?
+        }
+        "start_long" | "run_short" | "job" => {
+            let token = reserve(name, a)?;
+            PENDING.with(|slot| slot.set(token));
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+pub fn after(name: &str, a: &Value, body: &Value) {
+    match name {
+        "batch_edit" if body["verified"] == true => {
+            READS.lock().unwrap_or_else(|e| e.into_inner()).seen.clear();
+        }
+        "read_files" | "inspect_files" | "search_files" | "edit_snapshot" => {
+            let plan = READS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record(name, a, body);
+            DISPLAY.with(|slot| slot.set(plan));
+        }
+        "start_long" | "run_short" | "job" => {
+            let Some(ticket) = PENDING.with(Cell::take) else {
+                return;
+            };
+            let job = body["job_id"].as_str().or_else(|| a["job_id"].as_str());
+            let passed = successful(body)
+                && ticket.signature.is_some()
+                && fingerprint(&ticket.cwd) == ticket.signature;
+            TESTS.lock().unwrap_or_else(|e| e.into_inner()).finish(
+                ticket,
+                job,
+                body["running"] == true,
+                passed,
+            );
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn full_slice_preview_and_repeated_ranges() {
+        let mut reads = Reads::default();
+        let mut a = json!({"cwd":env!("CARGO_MANIFEST_DIR"),"files":[{"path":"Cargo.toml"}]});
+        let mut body = json!({"exit_code":0,"files":[{"text":"a\n".repeat(300)}]});
+        assert!(reads.record("read_files", &a, &body).cuts.is_empty());
+        assert!(reads.before(&a).is_err());
+        a["files"][0]["end"] = json!(300);
+        assert!(reads.before(&a).is_err());
+        a["files"][0]["end"] = Value::Null;
+        body["files"][0]["text"] = json!("图\n".repeat(3000));
+        let plan = reads.record("inspect_files", &a, &body);
+        assert_eq!(plan.cuts, vec![(0, "图\n".len() * 160)]);
+        a["files"][0]["end"] = json!(3000);
+        assert!(reads.before(&a).is_ok());
+        a["files"][0]["end"] = Value::Null;
+        a["focus_reason"] = json!("independent check");
+        assert!(reads.before(&a).is_ok());
+        assert!(reads.record("read_files", &a, &body).cuts.is_empty());
+        assert_eq!(preview(&"图".repeat(15000), 12000).chars().count(), 7200);
+    }
+
+    #[test]
+    fn only_clean_complete_checks_can_reserve_success() {
+        assert!(CHECK.is_match("python -m pytest tests/a.py"));
+        assert!(CHECK.is_match("cargo test -q"));
+        assert!(!CHECK.is_match("npm test && echo done"));
+        assert!(!CHECK.is_match("npm run check-other"));
+        assert!(successful(&json!({"exit_code":0,"stderr":"OK"})));
+        for signal in ["timed_out", "skipped", "truncated", "cancelled", "running"] {
+            assert!(!successful(&json!({"exit_code":0,(signal):true})));
+        }
+        assert!(!successful(&json!({"exit_code":0,"stdout":"ERROR bad"})));
+    }
+
+    #[test]
+    fn stale_job_cannot_release_new_reservation() {
+        let mut tests = Tests::default();
+        let ticket = Ticket {
+            key: [1; 32],
+            owner: 0,
+            cwd: PathBuf::new(),
+            signature: None,
+        };
+        let first = tests.reserve(ticket.clone(), 30, false).unwrap();
+        tests.finish(first.clone(), Some("j"), true, false);
+        assert!(tests.reserve(ticket.clone(), 30, false).is_err());
+        let current = tests.reserve(ticket.clone(), 30, true).unwrap();
+        tests.finish(first, Some("j"), false, false);
+        assert!(tests.reserve(ticket.clone(), 30, false).is_err());
+        tests.finish(current, None, false, true);
+        assert!(tests.reserve(ticket, 30, false).is_err());
+    }
+}

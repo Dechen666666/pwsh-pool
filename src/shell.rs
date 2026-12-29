@@ -30,7 +30,7 @@ builtin eval "$cmd" </dev/null
 "#;
 const TTL: Duration = Duration::from_secs(600);
 type Reply = Result<Value, String>;
-type Tree = Arc<Mutex<Option<OwnedHandle>>>;
+pub(crate) type Tree = Arc<Mutex<Option<OwnedHandle>>>;
 static CHILDREN: Mutex<Vec<Weak<Mutex<Option<OwnedHandle>>>>> = Mutex::new(Vec::new());
 static STOPPING: AtomicBool = AtomicBool::new(false);
 static JOBS: Mutex<VecDeque<(String, Arc<Task>)>> = Mutex::new(VecDeque::new());
@@ -50,13 +50,13 @@ fn failure(message: &str) -> Value {
     json!({"exit_code":-1,"stdout":"","stderr":message,"truncated":false})
 }
 
-fn close_tree(tree: &Tree) {
+pub(crate) fn close_tree(tree: &Tree) {
     // The last (non-inheritable) handle is protected by a mutex so that
     // cancellation, timeout, disconnect, and normal completion can race safely.
     drop(lock(tree).take());
 }
 
-fn attach(child: &Child) -> io::Result<OwnedHandle> {
+pub(crate) fn attach(child: &Child) -> io::Result<OwnedHandle> {
     // SAFETY: new unnamed job with default security and one owner. The supplied
     // limits and the child's live process handle outlive both synchronous calls.
     unsafe {
@@ -216,7 +216,7 @@ impl Drop for Process {
 
 // Enforce a wall-clock deadline even when a pipe read or write is blocked.
 // The caller joins the watchdog before a successful worker can be reused.
-fn timed<T>(tree: &Tree, deadline: Instant, f: impl FnOnce() -> T) -> Option<T> {
+pub(crate) fn timed<T>(tree: &Tree, deadline: Instant, f: impl FnOnce() -> T) -> Option<T> {
     thread::scope(|scope| {
         let (tx, rx) = mpsc::channel::<()>();
         let timer = scope.spawn(move || {

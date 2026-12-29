@@ -16,3 +16,5 @@ windows-sys = { version = "0.61", features = [
     "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_IO",
     "Win32_System_Memory", "Win32_System_Pipes", "Win32_System_SystemServices"
 ] }
+rusqlite = { version = "0.37", features = ["bundled"] }
+unicode-normalization = "0.1"

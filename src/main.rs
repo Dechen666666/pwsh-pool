@@ -1,10 +1,26 @@
-//! Bounded JSON-RPC transport for the nine local stdio tools.
+//! Bounded JSON-RPC transport for native and composite stdio tools.
+mod acceptance;
+mod bridge;
+mod checks;
+mod context;
 mod dispatch;
 mod editor;
 mod files;
+mod graph;
+mod guard;
+mod impact;
+mod ledger;
+mod metrics;
+mod pipeline;
 mod policy;
+mod recovery;
 mod routing;
+mod runtime;
+mod schedule;
 mod shell;
+mod skills;
+mod spec;
+mod symbols;
 mod transaction;
 
 use serde_json::{json, Value};
@@ -16,7 +32,6 @@ use std::{
         OnceLock,
     },
     thread,
-    time::Instant,
 };
 
 const LIMIT: u64 = 16 * 1024 * 1024;
@@ -49,6 +64,7 @@ fn schema() -> &'static Value {
         let snapshot = tools.iter_mut().find(|t| t["name"] == "edit_snapshot").unwrap();
         snapshot["inputSchema"]["properties"]["inspect"] = context;
         tools.push(dispatch::schema());
+        spec::extend(tools);
         spec
     })
 }
@@ -92,12 +108,17 @@ fn valid(v: &Value, s: &Value, root: &Value) -> bool {
                     return false;
                 }
             }
+            if s.get("properties").is_none() && s["additionalProperties"] != false {
+                return true;
+            }
             obj.iter()
                 .all(|(k, v)| s["properties"].get(k).is_some_and(|f| valid(v, f, root)))
         }
-        Some("array") => v
-            .as_array()
-            .is_some_and(|a| a.iter().all(|x| valid(x, &s["items"], root))),
+        Some("array") => v.as_array().is_some_and(|a| {
+            a.len() >= s["minItems"].as_u64().unwrap_or(0) as usize
+                && a.len() <= s["maxItems"].as_u64().unwrap_or(u64::MAX) as usize
+                && a.iter().all(|x| valid(x, &s["items"], root))
+        }),
         Some("integer") => v.as_i64().is_some_and(|n| {
             n >= s["minimum"].as_i64().unwrap_or(i64::MIN)
                 && n <= s["maximum"].as_i64().unwrap_or(i64::MAX)
@@ -193,22 +214,10 @@ fn request(mut msg: Value) {
             let callback = id.clone();
             if thread::Builder::new()
                 .spawn(move || {
-                    let start = Instant::now();
-                    let result = std::panic::catch_unwind(|| call(&tool, &params["arguments"]));
-                    let (body, failed) = match result {
-                        Ok(Ok(mut obj)) => {
-                            if let Some(fields) = obj.as_object_mut() {
-                                fields.entry("elapsed_ms").or_insert_with(|| {
-                                    json!(start.elapsed().as_secs_f64() * 1000.0)
-                                });
-                            }
-                            (obj.to_string(), false)
-                        }
-                        Ok(Err(msg)) => (msg, true),
-                        Err(_) => (
-                            "Internal error. Check the journal before retrying.".to_string(),
-                            true,
-                        ),
+                    let result = std::panic::catch_unwind(|| runtime::execute(&tool, &params["arguments"]));
+                    let (body,failed)=match result{
+                        Ok((obj,failed))=>(obj.to_string(),failed),
+                        Err(_)=>(json!({"ok":false,"error":"Internal error. Check actual effects before retrying.","do_not_retry_edit":true}).to_string(),true)
                     };
                     reply(
                         &callback,
@@ -246,6 +255,16 @@ fn receive(mut stream: impl BufRead) -> io::Result<()> {
 }
 
 fn main() -> io::Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("--assist") {
+        let event: Value = serde_json::from_reader(io::stdin().lock().take(LIMIT))?;
+        if let Some(response) = skills::hook(&event) {
+            send(response);
+        }
+        return Ok(());
+    }
+    if std::env::args().nth(1).as_deref() == Some("--symbols") {
+        return bridge::serve();
+    }
     if std::env::args().nth(1).as_deref() == Some("--route") {
         if routing::route(&std::env::args().nth(2).unwrap_or_default()).is_err() {
             eprintln!("Cannot verify tool input. Stop and inspect the routing configuration.");
@@ -255,12 +274,14 @@ fn main() -> io::Result<()> {
     }
     std::env::set_current_dir(assets())?;
     shell::warm();
+    bridge::schedule();
     // A failed pipe read must drain pending writes just like clean EOF.
     let result = receive(io::stdin().lock());
     while ACTIVE.load(Ordering::Acquire) != 0 {
         thread::sleep(std::time::Duration::from_millis(2));
     }
     shell::shutdown();
+    bridge::shutdown();
     result
 }
 

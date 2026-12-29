@@ -1,0 +1,517 @@
+{
+  "tools": [
+    {
+      "name": "read_files",
+      "description": "Batch 1..32 UTF-8 files or slices. Relative path and optional 1-based inclusive start/end. Returns size in bytes. Max 4 MiB/file, 32768 text chars. Check errors and truncated.",
+      "inputSchema": {
+        "$defs": {
+          "Slice": {
+            "additionalProperties": false,
+            "properties": {
+              "path": {
+                "maxLength": 1024,
+                "minLength": 1,
+                "title": "Path",
+                "type": "string"
+              },
+              "start": {
+                "default": 1,
+                "minimum": 1,
+                "title": "Start",
+                "type": "integer"
+              },
+              "end": {
+                "anyOf": [
+                  {
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "End"
+              }
+            },
+            "required": [
+              "path"
+            ],
+            "title": "Slice",
+            "type": "object"
+          }
+        },
+        "properties": {
+          "cwd": {
+            "title": "Cwd",
+            "type": "string"
+          },
+          "files": {
+            "items": {
+              "$ref": "#/$defs/Slice"
+            },
+            "title": "Files",
+            "type": "array"
+          }
+        },
+        "required": [
+          "cwd",
+          "files"
+        ],
+        "title": "read_filesArguments",
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "search_files",
+      "description": "Search 1..16 alternatives. Literal by default, regex=true for ripgrep line regex. context=0..10 includes lines before and after each hit. Use inspect_files for combined read/list/search. Check skipped and truncated.",
+      "inputSchema": {
+        "properties": {
+          "cwd": {
+            "title": "Cwd",
+            "type": "string"
+          },
+          "patterns": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Patterns",
+            "type": "array"
+          },
+          "globs": {
+            "default": [
+              "*"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "title": "Globs",
+            "type": "array"
+          },
+          "base": {
+            "default": ".",
+            "title": "Base",
+            "type": "string"
+          },
+          "case_sensitive": {
+            "default": true,
+            "title": "Case Sensitive",
+            "type": "boolean"
+          },
+          "max_hits": {
+            "default": 80,
+            "title": "Max Hits",
+            "type": "integer"
+          },
+          "regex": {
+            "default": false,
+            "title": "Regex",
+            "type": "boolean"
+          },
+          "context": {
+            "default": 0,
+            "title": "Context",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "cwd",
+          "patterns"
+        ],
+        "title": "search_filesArguments",
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "inspect_files",
+      "description": "First choice for mixed project queries in ONE call. Combine any of files (1..32 relative path/start/end slices, includes byte size), paths (stat up to 32), dirs (list up to 16 directories non-recursively, max_entries 1..300), patterns (1..16 OR literals or regex=true ripgrep line regex, context=0..10). globs filter entries and recursive search under base. Absolute cwd. Check exit_code, skipped and truncated.",
+      "inputSchema": {
+        "$defs": {
+          "Slice": {
+            "additionalProperties": false,
+            "properties": {
+              "path": {
+                "maxLength": 1024,
+                "minLength": 1,
+                "title": "Path",
+                "type": "string"
+              },
+              "start": {
+                "default": 1,
+                "minimum": 1,
+                "title": "Start",
+                "type": "integer"
+              },
+              "end": {
+                "anyOf": [
+                  {
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "End"
+              }
+            },
+            "required": [
+              "path"
+            ],
+            "title": "Slice",
+            "type": "object"
+          }
+        },
+        "properties": {
+          "cwd": {
+            "title": "Cwd",
+            "type": "string"
+          },
+          "files": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/Slice"
+            },
+            "title": "Files",
+            "type": "array"
+          },
+          "paths": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Paths",
+            "type": "array"
+          },
+          "dirs": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Dirs",
+            "type": "array"
+          },
+          "patterns": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Patterns",
+            "type": "array"
+          },
+          "globs": {
+            "default": [
+              "*"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "title": "Globs",
+            "type": "array"
+          },
+          "base": {
+            "default": ".",
+            "title": "Base",
+            "type": "string"
+          },
+          "case_sensitive": {
+            "default": true,
+            "title": "Case Sensitive",
+            "type": "boolean"
+          },
+          "max_hits": {
+            "default": 80,
+            "title": "Max Hits",
+            "type": "integer"
+          },
+          "regex": {
+            "default": false,
+            "title": "Regex",
+            "type": "boolean"
+          },
+          "context": {
+            "default": 0,
+            "title": "Context",
+            "type": "integer"
+          },
+          "max_entries": {
+            "default": 100,
+            "title": "Max Entries",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "cwd"
+        ],
+        "title": "inspect_filesArguments",
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "run_short",
+      "description": "Shell commands only. Prefer inspect_files for combined reads, metadata, listing and regex. Auto selects Git Bash for POSIX, PowerShell 7 otherwise. Validated read pipelines may reuse a worker. Scripts and state changes stay isolated. Absolute cwd, 100..10000 ms. Known builds/tests may return job_id. Check mode, exit_code, stderr, truncated. Never retry automatically.",
+      "inputSchema": {
+        "properties": {
+          "command": {
+            "title": "Command",
+            "type": "string"
+          },
+          "cwd": {
+            "title": "Cwd",
+            "type": "string"
+          },
+          "timeout_ms": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Timeout Ms"
+          },
+          "shell": {
+            "default": "auto",
+            "enum": [
+              "auto",
+              "powershell",
+              "bash"
+            ],
+            "title": "Shell",
+            "type": "string"
+          }
+        },
+        "required": [
+          "command",
+          "cwd"
+        ],
+        "title": "run_shortArguments",
+        "type": "object"
+      }
+    },
+    {
+      "name": "start_long",
+      "description": "Launch isolated non-interactive Bash or PowerShell. Use job to await, inspect or cancel job_id. Two simultaneous jobs, timeout 1..3600 seconds. Disconnect kills the process tree. No automatic retry.",
+      "inputSchema": {
+        "properties": {
+          "command": {
+            "title": "Command",
+            "type": "string"
+          },
+          "cwd": {
+            "title": "Cwd",
+            "type": "string"
+          },
+          "timeout_s": {
+            "default": 600,
+            "title": "Timeout S",
+            "type": "integer"
+          },
+          "shell": {
+            "default": "auto",
+            "enum": [
+              "auto",
+              "powershell",
+              "bash"
+            ],
+            "title": "Shell",
+            "type": "string"
+          }
+        },
+        "required": [
+          "command",
+          "cwd"
+        ],
+        "title": "start_longArguments",
+        "type": "object"
+      }
+    },
+    {
+      "name": "job",
+      "description": "Read a long job's output or cancel its process tree. wait_ms up to 20000. Keep the same MCP connection. Results expire after ten minutes or 32 jobs.",
+      "inputSchema": {
+        "properties": {
+          "job_id": {
+            "title": "Job Id",
+            "type": "string"
+          },
+          "action": {
+            "default": "status",
+            "enum": [
+              "status",
+              "cancel"
+            ],
+            "title": "Action",
+            "type": "string"
+          },
+          "wait_ms": {
+            "default": 0,
+            "title": "Wait Ms",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "job_id"
+        ],
+        "title": "jobArguments",
+        "type": "object"
+      }
+    },
+    {
+      "name": "edit_snapshot",
+      "description": "First step for source changes. Absolute Git root under E:/Workspaces or D:/Workspaces. Batch 1..24 assigned UTF-8 source paths relative to root with / and optional 1-based start/end lines. Missing targets allowed in existing folders. Returns text and opaque version for batch_edit on this connection (15 min, last 12). 48k returned characters. Check ok.",
+      "inputSchema": {
+        "$defs": {
+          "Slice": {
+            "additionalProperties": false,
+            "properties": {
+              "path": {
+                "maxLength": 1024,
+                "minLength": 1,
+                "title": "Path",
+                "type": "string"
+              },
+              "start": {
+                "default": 1,
+                "minimum": 1,
+                "title": "Start",
+                "type": "integer"
+              },
+              "end": {
+                "anyOf": [
+                  {
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "End"
+              }
+            },
+            "required": [
+              "path"
+            ],
+            "title": "Slice",
+            "type": "object"
+          }
+        },
+        "properties": {
+          "cwd": {
+            "title": "Cwd",
+            "type": "string"
+          },
+          "files": {
+            "items": {
+              "$ref": "#/$defs/Slice"
+            },
+            "title": "Files",
+            "type": "array"
+          }
+        },
+        "required": [
+          "cwd",
+          "files"
+        ],
+        "title": "edit_snapshotArguments",
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "batch_edit",
+      "description": "Apply 1..48 ordered exact old→new source replacements from edit_snapshot. Same Git root and version. old must match exactly once, LF strings. Empty old only creates missing files. preview=true checks and returns a diff without consuming the version. Never overlap another agent's assignment. On verified=true each file has been flushed and read back under lock. Check files (bytes, SHA256, first changed line excerpt) instead of reading again. On ok=false stop; review conflicts before a fresh snapshot. No blind retries.",
+      "inputSchema": {
+        "$defs": {
+          "Edit": {
+            "additionalProperties": false,
+            "properties": {
+              "path": {
+                "maxLength": 768,
+                "minLength": 1,
+                "title": "Path",
+                "type": "string"
+              },
+              "old": {
+                "maxLength": 524288,
+                "title": "Old",
+                "type": "string"
+              },
+              "new": {
+                "maxLength": 524288,
+                "title": "New",
+                "type": "string"
+              }
+            },
+            "required": [
+              "path",
+              "old",
+              "new"
+            ],
+            "title": "Edit",
+            "type": "object"
+          }
+        },
+        "properties": {
+          "cwd": {
+            "title": "Cwd",
+            "type": "string"
+          },
+          "version": {
+            "title": "Version",
+            "type": "string"
+          },
+          "edits": {
+            "items": {
+              "$ref": "#/$defs/Edit"
+            },
+            "title": "Edits",
+            "type": "array"
+          },
+          "preview": {
+            "default": false,
+            "title": "Preview",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "cwd",
+          "version",
+          "edits"
+        ],
+        "title": "batch_editArguments",
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false
+      }
+    }
+  ],
+  "instructions": "Combine read, metadata, listing and search with context via inspect_files in one call. Use read_files or search_files for single-purpose requests. For assigned Git source changes start directly with edit_snapshot, then batch_edit. verified=true includes disk readback and line excerpts. No duplicate reads. Absolute cwd. Same OS user, keep normal approvals."
+}

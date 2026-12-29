@@ -6,7 +6,7 @@ $ErrorActionPreference = 'Stop'
 $env:PSModulePath = Join-Path $PSHOME 'Modules'
 $allowed = @(
     'Get-Item','Get-ChildItem','Get-Content','Test-Path','Resolve-Path','Split-Path',
-    'Join-Path','Get-Location','Get-Date','Get-FileHash','Get-Command','Get-Process',
+    'Join-Path','Get-Location','pwd','Get-Date','Get-FileHash','Get-Command','Get-Process',
     'Select-String','Select-Object','Sort-Object','Measure-Object','Group-Object',
     'Where-Object','Get-Unique','Write-Output','Start-Sleep','Out-String',
     'ConvertFrom-Json','ConvertTo-Json','ConvertFrom-Csv','ConvertTo-Csv','Format-Table','Format-List'

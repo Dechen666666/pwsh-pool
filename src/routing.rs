@@ -382,6 +382,15 @@ fn decision(mode: &str, event: &Value) -> Result<Value, ()> {
         if lead {
             msg.push_str(PLAN);
         }
+        if crate::compact_mode() {
+            msg="使用 pwsh_pool 的 read、run、wait、edit、graph、plan、task、stats。前五项用 op 选择原操作。读搜按需，编辑先用 edit 的 edit_snapshot 再 batch_edit；待完成命令凭 job_id 调 wait，禁止重交。".to_owned();
+            if lead {
+                msg.push_str(S_LEAD);
+                msg.push_str("需要划分多组写入时调用 plan。")
+            } else {
+                msg.push_str("只做分配文件和局部验收，不再委派。")
+            }
+        }
         return Ok(json!({"hookEventName":kind,"additionalContext":msg}));
     }
     if kind != "PreToolUse" {
@@ -390,6 +399,30 @@ fn decision(mode: &str, event: &Value) -> Result<Value, ()> {
     let tool = event["tool_name"].as_str().ok_or(())?;
     let args = &event["tool_input"];
     let arg = |key: &str| args[key].as_str().filter(|s| !s.is_empty());
+    if claude
+        && (matches!(
+            tool,
+            "mcp__pwsh_pool__read_files"
+                | "mcp__pwsh_pool__search_files"
+                | "mcp__pwsh_pool__inspect_files"
+                | "mcp__pwsh_pool__context_pack"
+                | "mcp__pwsh_pool__edit_snapshot"
+                | "mcp__pwsh_pool__parallel_batch"
+                | "mcp__pwsh_pool__execute_pipeline"
+                | "mcp__pwsh_pool__read"
+        ) || (tool == "mcp__pwsh_pool__edit" && arg("op") == Some("edit_snapshot")))
+    {
+        if let Some(id) = event["agent_id"]
+            .as_str()
+            .filter(|id| !id.trim().is_empty() && id.len() <= 128)
+        {
+            if args.is_object() {
+                let mut updated = args.clone();
+                updated["agent_id"] = json!(id);
+                return Ok(json!({"hookEventName":kind,"updatedInput":updated}));
+            }
+        }
+    }
     if mode == "query" {
         return Ok(
             if matches!(tool, "Bash" | "PowerShell") && arg("command").is_some_and(route_read) {
@@ -413,7 +446,7 @@ fn decision(mode: &str, event: &Value) -> Result<Value, ()> {
     if claude
         && matches!(
             tool,
-            "mcp__pwsh_pool__run_short" | "mcp__pwsh_pool__start_long"
+            "mcp__pwsh_pool__run_short" | "mcp__pwsh_pool__start_long" | "mcp__pwsh_pool__run"
         )
     {
         let dir = absolute(cwd, arg("cwd").unwrap_or("."))?;
@@ -472,7 +505,10 @@ pub fn route(mode: &str) -> Result<(), ()> {
         return Err(());
     }
     let event: Value = serde_json::from_slice(&data).map_err(|_| ())?;
-    let result = decision(mode, &event)?;
+    let mut result = decision(mode, &event)?;
+    if crate::compact_mode() && result["permissionDecision"] == "deny" {
+        result["permissionDecisionReason"]=json!("PWSH_POOL_ROUTE: 未执行。读搜用 read，命令用 run，改源码用 edit，op 先 edit_snapshot 再 batch_edit。权限或工具不可用时停止。");
+    }
     let output = if result.get("hookEventName").is_some() {
         json!({"hookSpecificOutput":result})
     } else {

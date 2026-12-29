@@ -50,7 +50,7 @@ use windows_sys::Win32::{
 };
 
 const SESSION: &str = "PWSH_POOL_BROKER_SESSION";
-const CAPACITY: usize = 4;
+const CAPACITY: usize = 12;
 const LISTENERS: u32 = CAPACITY as u32 + 2;
 const DETACHED_TTL: Duration = Duration::from_secs(3600 + 600);
 const RESPONSE_LIMIT: u64 = 64 * 1024 * 1024;
@@ -152,6 +152,7 @@ const ENVIRONMENT: &[&str] = &[
     "NUMBER_OF_PROCESSORS",
     "PSModulePath",
     "HOME",
+    "PWSH_POOL_POLICY_FILE",
     "PWSH_POOL_PROJECT_ROOT",
     "PWSH_POOL_AUTO_GRAPH",
     "PWSH_POOL_GRAPH_CACHE",
@@ -301,7 +302,7 @@ impl Endpoint {
         }
         Ok(Self {
             owner,
-            path: format!(r"\\.\pipe\pwsh-pool-v5-{:x}", h.finalize()),
+            path: format!(r"\\.\pipe\pwsh-pool-v5-mux-{:x}", h.finalize()),
         })
     }
 
@@ -451,6 +452,7 @@ struct Worker {
 impl Worker {
     fn start(role: &str) -> io::Result<Self> {
         let mut command = child_command()?;
+        command.arg("--classic");
         command.current_dir(
             WORKSPACE
                 .get()
@@ -508,39 +510,103 @@ impl Worker {
         Ok(())
     }
 
-    fn response(&mut self, request: &[u8]) -> io::Result<Vec<u8>> {
-        // The native transport ignores notifications. A blank internal frame
-        // acknowledges one without inserting a JSON-RPC reply into stdout.
-        if notification(request) {
-            return Ok(vec![b'\n']);
-        }
-        let _deadline = Deadline::arm(WORKER_IO)?;
-        self.child
-            .stdin
-            .as_mut()
-            .expect("piped stdin")
-            .write_all(request)?;
-        frame(&mut self.output, RESPONSE_LIMIT)?
-            .ok_or_else(|| io::Error::other("Worker disconnected"))
+    fn forward(&mut self, pipe: &mut BufReader<&mut File>) -> bool {
+        self.pump(pipe).is_ok()
     }
 
-    fn forward(&mut self, pipe: &mut BufReader<&mut File>) -> bool {
-        // Drain exactly one worker response even when the client disconnects
-        // mid-request. Never give a later connection a stale response.
-        while let Ok(Some(request)) = request_frame(pipe) {
-            let Ok(reply) = self.response(&request) else {
-                // Worker framing is now uncertain. Retire it, never replay.
-                return false;
-            };
-            let Ok(_deadline) = Deadline::arm(TRANSFER) else {
-                break;
-            };
-            if pipe.get_mut().write_all(&reply).is_err() {
-                break;
+    fn pump(&mut self, pipe: &mut BufReader<&mut File>) -> io::Result<()> {
+        let mut pending = PendingIds::default();
+        let mut attached = true;
+        loop {
+            if !pending.0.is_empty() {
+                pending.check_age(WORKER_IO)?;
+                if available(&self.output, self.output.get_ref().as_raw_handle())? {
+                    let _deadline = Deadline::arm(TRANSFER)?;
+                    let reply = frame(&mut self.output, RESPONSE_LIMIT)?
+                        .ok_or_else(|| io::Error::other("Worker disconnected"))?;
+                    pending.remove(&reply)?;
+                    if attached && pipe.get_mut().write_all(&reply).is_err() {
+                        attached = false
+                    }
+                    continue;
+                }
             }
+            if !attached {
+                if pending.0.is_empty() {
+                    return Ok(());
+                }
+            } else if pending.0.len() < 32
+                && (pending.0.is_empty()
+                    || available(pipe, pipe.get_ref().as_raw_handle()).unwrap_or(true))
+            {
+                match request_frame(pipe) {
+                    Ok(Some(request)) => {
+                        if !notification(&request) {
+                            pending.add(&request)?;
+                            let _deadline = Deadline::arm(TRANSFER)?;
+                            self.child
+                                .stdin
+                                .as_mut()
+                                .expect("piped stdin")
+                                .write_all(&request)?;
+                        }
+                    }
+                    _ => attached = false,
+                }
+                continue;
+            }
+            thread::sleep(Duration::from_millis(2));
         }
-        true
     }
+}
+
+// All requests go through the native concurrent dispatcher. Never reuse a
+// worker until every outstanding response has been drained and matched.
+#[derive(Default)]
+struct PendingIds(HashMap<serde_json::Value, Instant>);
+impl PendingIds {
+    fn id(line: &[u8]) -> serde_json::Value {
+        serde_json::from_slice::<serde_json::Value>(line)
+            .ok()
+            .and_then(|mut v| v.get_mut("id").map(serde_json::Value::take))
+            .unwrap_or_default()
+    }
+    fn add(&mut self, line: &[u8]) -> io::Result<()> {
+        if self.0.insert(Self::id(line), Instant::now()).is_some() {
+            return Err(io::Error::other("Duplicate in-flight JSON-RPC ID"));
+        }
+        Ok(())
+    }
+    fn remove(&mut self, line: &[u8]) -> io::Result<()> {
+        self.0
+            .remove(&Self::id(line))
+            .map(|_| ())
+            .ok_or_else(|| io::Error::other("Unmatched broker reply"))
+    }
+    fn check_age(&self, limit: Duration) -> io::Result<()> {
+        if self.0.values().any(|start| start.elapsed() > limit) {
+            return Err(io::Error::other("Broker reply timed out"));
+        }
+        Ok(())
+    }
+}
+fn available<T: Read>(reader: &BufReader<T>, raw: HANDLE) -> io::Result<bool> {
+    if !reader.buffer().is_empty() {
+        return Ok(true);
+    }
+    let mut bytes = 0;
+    // SAFETY: raw is the live reader's pipe, and no data buffer is requested.
+    check(unsafe {
+        windows_sys::Win32::System::Pipes::PeekNamedPipe(
+            raw,
+            null_mut(),
+            0,
+            null_mut(),
+            &mut bytes,
+            null_mut(),
+        )
+    })?;
+    Ok(bytes > 0)
 }
 
 // An occupied key with no worker is leased by exactly one connection.
@@ -676,20 +742,59 @@ fn serve(auto: bool) -> io::Result<()> {
 }
 
 fn relay(pipe: &mut File) -> io::Result<()> {
-    let mut input = io::stdin().lock();
+    use std::sync::mpsc::{sync_channel, RecvTimeoutError};
+    let (tx, rx) = sync_channel(4);
+    thread::Builder::new().spawn(move || {
+        let mut input = io::stdin().lock();
+        loop {
+            let row = request_frame(&mut input);
+            let done = !matches!(row, Ok(Some(_)));
+            if tx.send(row).is_err() || done {
+                return;
+            }
+        }
+    })?;
     let mut output = io::stdout().lock();
     let mut pipe = BufReader::new(pipe);
-    while let Some(request) = request_frame(&mut input)? {
-        let _deadline = Deadline::arm(WORKER_IO + TRANSFER * 3)?;
-        pipe.get_mut().write_all(&request)?;
-        let response = frame(&mut pipe, RESPONSE_LIMIT)?
-            .ok_or_else(|| io::Error::other("Lost broker connection"))?;
-        if response != b"\n" {
+    let mut pending = PendingIds::default();
+    let mut eof = false;
+    loop {
+        if pending.0.is_empty() && eof {
+            return Ok(());
+        }
+        pending.check_age(WORKER_IO + TRANSFER * 3)?;
+        if !pending.0.is_empty() && available(&pipe, pipe.get_ref().as_raw_handle())? {
+            let _deadline = Deadline::arm(TRANSFER)?;
+            let response = frame(&mut pipe, RESPONSE_LIMIT)?
+                .ok_or_else(|| io::Error::other("Lost broker connection"))?;
+            pending.remove(&response)?;
             output.write_all(&response)?;
             output.flush()?;
+            continue;
+        }
+        if eof || pending.0.len() >= 32 {
+            thread::sleep(Duration::from_millis(2));
+            continue;
+        }
+        let next = if pending.0.is_empty() {
+            rx.recv().map_err(|_| io::Error::other("Lost MCP input"))?
+        } else {
+            match rx.recv_timeout(Duration::from_millis(2)) {
+                Ok(v) => v,
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(_) => return Err(io::Error::other("Lost MCP input")),
+            }
+        };
+        if let Some(request) = next? {
+            if !notification(&request) {
+                pending.add(&request)?;
+                let _deadline = Deadline::arm(TRANSFER)?;
+                pipe.get_mut().write_all(&request)?;
+            }
+        } else {
+            eof = true;
         }
     }
-    Ok(())
 }
 
 fn client(close: bool, role: u8) -> io::Result<()> {

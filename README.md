@@ -35,7 +35,7 @@ cargo build --release --locked
 }
 ```
 
-接入后可运行 `tools/list` 核对默认的 19 个工具。启动参数 `--compact` 可切换为 8 个入口。安装 MCP 服务不会自动修改客户端的 Hook 或个人规则。
+无参数启动默认显示 8 个精简入口，使用 `--classic` 显示下列 19 个原始工具。已有 `codex` 和 `claude` 角色参数保留原始工具名，需要精简时追加 `--compact`。Hook 进程使用精简模式时也要在 `--route claude`、`--route query` 或 `--route source` 后追加 `--compact`，并将客户端匹配器和个人规则同步到实际工具名。安装程序不会修改客户端配置。
 
 ## 工具
 
@@ -76,7 +76,7 @@ cargo build --release --locked
 ## 任务、等待和日志
 
 1. **提交一次**。短命令用 `run_short`。原有 `timeout_ms` 现在限制前台等待时间，到点返回 `job_id` 和 `promoted:true`，命令继续执行。需要硬超时时请指定 `background_timeout_s`。已知长任务直接用 `start_long` 和 `timeout_s`。两者默认运行上限 600 秒，最多 3600 秒，从获得名额开始计算。具有长任务特征且未传 `timeout_ms` 的命令仍可直接后台执行。
-2. **按 ID 等待**。每连接最多同时运行两个命令。各新版进程通过 Windows 命名互斥量共用两个重任务和四个轻任务名额。分类依据命令文本，包装脚本可能无法识别。同一连接、同类任务按提交顺序入场。排队时 `running:true`、`queued:true`，`queue_position` 仅表示本连接同类队列的位置。队列等待不计入运行上限。表内最多 64 项，满时优先回收已完成记录，没有可回收记录才拒绝。完成记录最多保留约 10 分钟。
+2. **按 ID 等待**。每连接默认有两个短命令名额和两个后台名额。全机默认有四个交互、四个轻任务和两个重任务名额。命令分类检查可执行程序及常见包装器，动态脚本可能无法识别。Godot 任务按 `cwd` 所属 Git 工作树互斥，未找到 Git 根目录时按 `cwd` 互斥。执行目标由其他参数指定时请将 `cwd` 设为目标工作树。运行中转后台会在取得后台名额后释放交互名额，期间保持原名额，不重启命令。排队时 `running:true`、`queued:true`，`queue_position` 仅表示本连接同类同资源队列中的位置。排队时间不计入运行上限。表内最多 64 项，满时优先回收已完成记录，完成记录最多保留约 10 分钟。
 3. **等待条件**。`job`、`collect_jobs`、`wait_for` 的 `wait_ms` 上限为 120000 毫秒。请确保客户端请求超时留有余量。多个条件共享同一截止时间。传 `cwd` 和相对 `file` 可等待文件出现，传 `pid` 可等待进程退出。示例同时等待任务结束和日志出现关键字。
 
 ```json
@@ -91,20 +91,22 @@ cargo build --release --locked
 
 日志按去除控制序列后的 UTF-8 字节计数，续读传 `next_offset` 并省略 `search`。`has_more` 表示还有下一页，日志页的 `truncated` 表示内容存在缺失。日志可能含有业务数据，避免输出凭据。普通 stdio 连接断开会清理子进程树。
 
+`wait_for` 等文件时可传 `newer_than_ms`（Unix 毫秒时间戳，文件修改时间必须严格晚于该值）与 `stable_ms`（大小和修改时间保持不变的毫秒数）。观察到期返回 `matched:false`、`timed_out:true`，请求本身成功。任务完成事件附带每流最后 1024 个字符。要避免轮询重复输出，首次 `job` 传 `cursor:{}`，下次原样带回响应中的 `cursor`。每个读取者独立使用游标，检查 `has_more` 分流续读。
+
 ## 精简调用
 
 - `--compact` 通过 `op` 选择原工具，其他字段与原参数同级。例如向 `run` 传入 `{"op":"run_short","cwd":"E:/Workspaces/demo","command":"git status --short"}`。每个入口只允许本组操作，展开后仍校验完整参数。
 - `read` 包含读搜、上下文和组合查询，`run` 包含两种命令，`wait` 包含任务、日志和条件等待，`edit` 包含快照、编辑和编辑后检查，`graph` 包含图谱和影响分析。`plan`、`task`、`stats` 直接使用原有参数。
-- 多个代理共用连接时，请用稳定的 `agent_id` 或 MCP 的 `params._meta.agent_id` 区分读取记录。完全匿名的连接仍按原方式去重，必要复核可传 `focus_reason`。测试预约仍跨代理共享。
+- 多个代理共用连接时，用稳定的 `agent_id` 或 MCP 的 `params._meta.agent_id` 区分读取记录。Claude 的 PreToolUse 路由会在事件提供代理 ID 时返回 `updatedInput`，不改变授权决定。客户端需为读取工具匹配该 Hook。无身份的重复读取只提示，明确身份的重复读取仍需提供 `focus_reason`。测试预约跨代理共享。
 - `inspect_files` 传 `compact:true` 时目录仅列路径，目录名以斜线结尾。缺少目录、元数据路径或搜索起点时可保留其他结果。检查 `partial`、`errors` 和退出码。越权路径仍拒绝。
-- 常见只读 Git 命令可直接执行。此路径禁用分页、外部差异程序、全局和系统配置，忽略文件与换行规则可能有差别。仓库自身的配置仍然生效。仅对可信工作区授权运行命令。
+- Git 只读快捷路径保留系统、全局和仓库配置，包括换行、忽略和 LFS 规则。本次进程关闭 fsmonitor、未跟踪缓存、Hook、外部 diff 和 textconv，使用 `core.quotePath=false`。仓库过滤器可能执行外部程序，请只在已信任的仓库运行。
 - 受保护的编辑流程支持普通复合业务名及 `.gdshaderinc`、`.tscn`、`.tres`、`.md`。敏感配置和代理指令文件仍受限。文件名检查无法识别普通文件中的敏感内容。
 
 ## 可选的本地常驻模式
 
 默认关闭。使用 `--broker-client codex` 或 `--broker-client claude` 按需启动，也可以用 `--broker` 在前台单独运行。客户端通过环境变量 `PWSH_POOL_BROKER_SESSION` 提供每个会话独有的随机 UUID v4。重连需保留相同值、角色、程序路径、工作目录、登录身份和允许的运行环境。不要把该值写入仓库。使用 `--broker-close codex` 或 `--broker-close claude` 关闭相应的空闲会话。
 
-仅限本机同一用户，管道双向核验对端进程。每个实例最多保留四个隔离的原生 worker，每个会话串行转发请求，断开后最多保留 70 分钟。自动实例在无会话约 5 秒后退出。存活的 worker 可以在重连后继续查询任务，丢失的回复不会自动重放。若实例或 worker 已退出，新连接会提示 `fresh`，旧任务和编辑版本无法恢复。依赖客户端进程树的宿主可能在关闭时一并终止常驻实例。该模式不会安装系统服务，也不会跨版本迁移运行中的任务。
+仅限本机同一用户，管道双向核验对端进程。每个实例最多保留十二个隔离的原生 worker，每个会话按 JSON-RPC ID 并发转发最多 32 个请求，断开后最多保留 70 分钟。自动实例在无会话约 5 秒后退出。存活的 worker 可以在重连后继续查询任务，丢失的回复不会自动重放。若实例或 worker 已退出，新连接会提示 `fresh`，旧任务和编辑版本无法恢复。依赖客户端进程树的宿主可能在关闭时一并终止常驻实例。该模式不会安装系统服务，也不会跨版本迁移运行中的任务。
 
 ## R4 可选功能
 
@@ -127,7 +129,25 @@ Codex 和 Claude Code 连接同一个版本的 MCP 服务后，可以直接给 `
 
 ## 工作区与权限
 
-- 源码编辑策略位于 [src/policy.rs](src/policy.rs)。发布版使用示例根目录 `E:/Workspaces/` 和 `D:/Workspaces/`，排除 `E:/Workspaces/tools`。示例项目 `E:/Workspaces/panel` 只允许符合规则的关联 PR 工作树。部署到其他目录时，请核对策略、工具描述和路径测试后重新编译。
+- 源码编辑策略位于 [src/policy.rs](src/policy.rs)。未配置时使用示例工作根。部署前为服务和各 Hook 指定同一份可信的 `PWSH_POOL_POLICY_FILE`。文件必须位于 Git 工作树之外，使用本机 JSON 文件绝对路径，不会从项目自动加载。格式或字段错误会终止启动。修改后新进程生效。
 - 命令工具使用启动服务的 Windows 账号权限。文件编辑策略不能限制任意 Shell 命令的全部效果。只连接可信客户端，保留客户端的权限控制。
 - 快照版本和后台任务 ID 属于创建它们的连接。发现版本冲突时，先核对并发变更。若已提交但清理失败，保留回执并检查实际文件。
 - 本仓库只提供原生 Rust 服务及其构建依赖。个人配置、业务项目和机器专用性能报告均不随仓库发布。
+
+### 本机策略示例
+
+```json
+{
+  "roots": ["E:/Workspaces", "D:/Workspaces"],
+  "exclude": ["E:/Workspaces/tools"],
+  "linked_worktrees": ["E:/Workspaces/panel"],
+  "deny_files": ["generated.gd"],
+  "heavy": 2, "light": 4, "interactive": 4, "local": 2
+}
+```
+
+策略中的目录列表替换示例值。仅允许编辑 `roots` 下的 Git 工作树。`exclude` 排除指定目录和子目录，`linked_worktrees` 仅允许合规的关联 PR 工作树，`deny_files` 追加禁止编辑的文件名。内置敏感路径、指令、扩展名与路径检查继续生效。四类数值范围 1 至 16，建议同一台机器使用相同名额。旧进程不会参与新版本的全部调度限制。
+
+### Windows 负载验收
+
+单独运行 `cargo test --locked --test protocol foreground_latency_under_saturation -- --ignored --nocapture`。三个已预热的服务连接共享四个长任务，分别发起 30 条短查询。测试要求 90 个结果均成功，按最近秩计算的 P95 不超过 300 毫秒。该测试依赖机器负载，默认单测不启用。

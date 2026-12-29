@@ -26,6 +26,8 @@ pub fn extend(tools: &mut Vec<Value>) {
     tools.push(json!({"name":"wait_for","description":"Wait until any job ends, file appears, job log contains literal text, or process exits. One shared deadline (default 10s).",
         "inputSchema":{"type":"object","additionalProperties":false,"properties":{
         "cwd":{"type":"string"},"file":{"type":"string","minLength":1,"maxLength":360,"description":"Relative to cwd."},
+        "newer_than_ms":{"type":"integer","minimum":0,"description":"Require file mtime after Unix timestamp in milliseconds."},
+        "stable_ms":{"type":"integer","minimum":0,"maximum":120000,"description":"Require unchanged size and mtime for this interval."},
         "pid":{"type":"integer","minimum":1,"maximum":4294967295u64},
         "job_id":{"type":"string","minLength":1,"maxLength":128},
         "wait_ms":{"type":"integer","minimum":0,"maximum":120000},
@@ -50,13 +52,17 @@ pub fn extend(tools: &mut Vec<Value>) {
         }
         match name.as_str() {
             "inspect_files"=> p["compact"]=json!({"type":"boolean","description":"List paths only. Directories end with /."}),
-            "edit_snapshot"=>p["inspect"]["properties"]["compact"]=json!({"type":"boolean"}),
+            "edit_snapshot"=>{
+                p["inspect"]["properties"]["compact"]=json!({"type":"boolean"});
+                t["description"]=json!("Snapshot 1..24 assigned UTF-8 source files in a permitted Git root. Use absolute cwd and relative paths, then batch_edit on the same connection.");
+            }
             "parallel_batch"=>p["items"]["items"]["properties"]["args"]["properties"]["compact"]=json!({"type":"boolean"}),
             "collect_jobs" | "job" => {
                 p["wait_ms"]["minimum"]=json!(0);
                 p["wait_ms"]["maximum"]=json!(120000);
                 if name=="job" {
                     p["action"]["enum"]=json!(["status","cancel","log"]);
+                    p["cursor"]=json!({"type":"object","additionalProperties":false,"description":"Pass {} for incremental output, then send the returned cursor.","properties":{"stdout":{"type":"integer","minimum":0},"stderr":{"type":"integer","minimum":0}}});
                     p["stream"]=json!({"type":"string","enum":["stdout","stderr"]});
                     p["offset"]=json!({"type":"integer","minimum":0});
                     p["length"]=json!({"type":"integer","minimum":1,"maximum":65536});

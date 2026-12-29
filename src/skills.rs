@@ -203,7 +203,7 @@ pub fn hook(event: &Value) -> Option<Value> {
             let tool = event["tool_name"].as_str().unwrap_or_default();
             if matches!(
                 tool,
-                "mcp__pwsh_pool__run_short" | "mcp__pwsh_pool__start_long"
+                "mcp__pwsh_pool__run_short" | "mcp__pwsh_pool__start_long" | "mcp__pwsh_pool__run"
             ) {
                 let agent = event["agent_id"].as_str().unwrap_or_default().trim();
                 let reason = args["focus_reason"].as_str().unwrap_or_default().trim();

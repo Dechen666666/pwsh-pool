@@ -23,6 +23,7 @@ type Res<T> = Result<T, String>;
 struct FileWatch {
     root: PathBuf,
     name: String,
+    last: Option<(u64, std::time::SystemTime, Instant)>,
 }
 
 impl FileWatch {
@@ -39,10 +40,14 @@ impl FileWatch {
             return Err("Expected a safe relative file path".into());
         }
         let root = local_root(cwd.as_str().ok_or("Missing cwd for file")?)?;
-        Ok(Self { root, name })
+        Ok(Self {
+            root,
+            name,
+            last: None,
+        })
     }
 
-    fn present(&self) -> Res<bool> {
+    fn present(&mut self, newer: Option<u64>, stable: Duration) -> Res<bool> {
         let mut path = self.root.clone();
         // Missing components may appear as junctions between checks. Never read file contents.
         let mut parts = self.name.split('/').peekable();
@@ -50,7 +55,10 @@ impl FileWatch {
             path.push(part);
             let meta = match path.symlink_metadata() {
                 Ok(meta) => meta,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    self.last = None;
+                    return Ok(false);
+                }
                 Err(e) => return Err(e.to_string()),
             };
             if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
@@ -62,7 +70,26 @@ impl FileWatch {
                 return Err("Excluded path".into());
             }
             if parts.peek().is_none() {
-                return Ok(meta.is_file());
+                let modified = meta.modified().map_err(|e| e.to_string())?;
+                if !meta.is_file()
+                    || newer.is_some_and(|ms| {
+                        modified
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_millis()
+                            <= ms as u128
+                    })
+                {
+                    self.last = None;
+                    return Ok(false);
+                }
+                if let Some((size, stamp, since)) = self.last {
+                    if size == meta.len() && stamp == modified {
+                        return Ok(since.elapsed() >= stable);
+                    }
+                }
+                self.last = Some((meta.len(), modified, Instant::now()));
+                return Ok(stable.is_zero());
             }
             if !meta.is_dir() {
                 return Err("Expected a directory in file path".into());
@@ -165,13 +192,41 @@ impl LogWatch {
     }
 }
 
+fn tail(value: &Value) -> String {
+    let text = value.as_str().unwrap_or("");
+    let start = text.char_indices().rev().nth(1023).map_or(0, |(i, _)| i);
+    text[start..].to_owned()
+}
+
 fn wait(args: &Value, mut call: impl FnMut(&Value) -> Res<Value>) -> Res<Value> {
     let start = Instant::now();
-    fields(args, &["job_id", "cwd", "file", "log", "pid", "wait_ms"])?;
+    fields(
+        args,
+        &[
+            "job_id",
+            "cwd",
+            "file",
+            "log",
+            "pid",
+            "wait_ms",
+            "newer_than_ms",
+            "stable_ms",
+        ],
+    )?;
+    if args.get("file").is_none()
+        && (args.get("newer_than_ms").is_some() || args.get("stable_ms").is_some())
+    {
+        return Err("File conditions require file".into());
+    }
+    let newer = args
+        .get("newer_than_ms")
+        .map(|v| v.as_u64().ok_or("Invalid file timestamp"))
+        .transpose()?;
+    let stable = Duration::from_millis(number(args.get("stable_ms"), 0, 0, 120000)? as u64);
     let ms = number(args.get("wait_ms"), 10_000, 0, 120_000)?;
     let deadline = start + Duration::from_millis(ms as u64);
     let job = args.get("job_id").map(job_id).transpose()?;
-    let file = args
+    let mut file = args
         .get("file")
         .map(|f| FileWatch::new(&args["cwd"], f))
         .transpose()?;
@@ -188,6 +243,7 @@ fn wait(args: &Value, mut call: impl FnMut(&Value) -> Res<Value>) -> Res<Value> 
             match status["running"].as_bool() {
                 Some(false) => {
                     break json!({"event":"job","job_id":id,"running":false,
+                        "stdout_tail":tail(&status["stdout"]),"stderr_tail":tail(&status["stderr"]),
                         "exit_code":status["exit_code"],"cancelled":status["cancelled"],
                         "job_timed_out":status["timed_out"],"truncated":status["truncated"]});
                 }
@@ -195,8 +251,8 @@ fn wait(args: &Value, mut call: impl FnMut(&Value) -> Res<Value>) -> Res<Value> 
                 None => return Err("Cannot inspect job. Check job_id".into()),
             }
         }
-        if let Some(file) = &file {
-            if file.present()? {
+        if let Some(file) = &mut file {
+            if file.present(newer, stable)? {
                 break json!({"event":"file","file":file.name});
             }
         }
@@ -220,13 +276,13 @@ fn wait(args: &Value, mut call: impl FnMut(&Value) -> Res<Value>) -> Res<Value> 
             continue;
         }
         // Block once per cycle. With a single waitable object no polling is needed
-        // except to respect the status endpoint's per-call 20 s limit.
+
         let poll = Duration::from_millis(125);
         if job.is_some() {
             slice = if file.is_some() || log.is_some() || process.is_some() {
                 left.min(poll)
             } else {
-                left.min(Duration::from_secs(20))
+                left
             };
         } else if let Some(process) = &process {
             let delay = if file.is_some() || log.is_some() {
@@ -242,7 +298,7 @@ fn wait(args: &Value, mut call: impl FnMut(&Value) -> Res<Value>) -> Res<Value> 
         }
     };
     let matched = !result["event"].is_null();
-    result["ok"] = json!(matched);
+    result["ok"] = json!(true);
     result["matched"] = json!(matched);
     result["timed_out"] = json!(!matched);
     result["elapsed_ms"] = json!(start.elapsed().as_millis());

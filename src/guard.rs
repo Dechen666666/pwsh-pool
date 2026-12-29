@@ -107,9 +107,8 @@ fn reader_id(a: &Value) -> Option<Key> {
 impl Reads {
     fn before(&self, a: &Value) -> Result<(), String> {
         let id = reader_id(a);
-        // Legacy connections deduplicate anonymous requests. Once a connection is
-        // shared, untagged callers cannot safely be assumed to be the same reader.
-        if id.is_none() && self.readers.iter().any(|(k, r)| k.is_some() && r.active()) {
+        // Anonymous calls may be from different agents sharing a transport.
+        if id.is_none() {
             return Ok(());
         }
         self.readers.get(&id).map_or(Ok(()), |r| r.before(a))
@@ -190,6 +189,7 @@ impl Reader {
         self.last = Some(now);
         self.count += 1;
         let focus = !snapshot && !reason(a);
+        plan.repeated = focus && reader_id(a).is_none() && self.before(a).is_err();
         if focus && matches!(self.count, 3 | 6 | 10) {
             plan.checkpoint = Some(self.count);
         }
@@ -275,6 +275,7 @@ fn preview(text: &str, budget: usize) -> &str {
 // response on the same thread. Only byte offsets and counters survive between hooks.
 #[derive(Default)]
 struct Presentation {
+    repeated: bool,
     checkpoint: Option<usize>,
     cuts: Vec<(usize, usize)>,
 }
@@ -289,6 +290,9 @@ pub fn display(name: &str, _a: &Value, body: &mut Value) {
         return;
     }
     let plan = DISPLAY.with(Cell::take);
+    if plan.repeated {
+        body["read_hint"]=json!("Unchanged ranges were recently returned on this connection. Reuse them when available.");
+    }
     if let Some(n) = plan.checkpoint {
         body["read_checkpoint"] = json!(format!("Read {n} on this connection. Proceed if the evidence is sufficient, or focus on the missing context."));
     }
@@ -602,6 +606,7 @@ mod tests {
     fn full_slice_preview_and_repeated_ranges() {
         let mut reads = Reads::default();
         let mut a = json!({"cwd":env!("CARGO_MANIFEST_DIR"),"files":[{"path":"Cargo.toml"}]});
+        a["agent_id"] = json!("reader");
         let mut body = json!({"exit_code":0,"files":[{"text":"a\n".repeat(300)}]});
         assert!(reads.record("read_files", &a, &body).cuts.is_empty());
         assert!(reads.before(&a).is_err());
@@ -626,8 +631,9 @@ mod tests {
         let mut a = json!({"cwd":env!("CARGO_MANIFEST_DIR"),"files":[{"path":"Cargo.toml"}]});
         let body = json!({"exit_code":0,"files":[{"text":"data"}]});
         reads.record("read_files", &a, &body);
+        assert!(reads.before(&a).is_ok());
         a["agent_id"] = json!("   ");
-        assert!(reads.before(&a).is_err());
+        assert!(reads.before(&a).is_ok());
         for id in ["first", "second"] {
             a["agent_id"] = json!(id);
             assert!(reads.before(&a).is_ok());

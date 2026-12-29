@@ -16,6 +16,7 @@ struct Status {
     mode: &'static str,
     admitted: Option<Instant>,
     promoted: bool,
+    interactive: bool,
     exited: bool,
     done: Option<(Instant, i32)>,
     flag: &'static str,
@@ -24,6 +25,7 @@ pub(super) struct Task {
     started: Instant,
     shell: &'static str,
     heavy: bool,
+    resource: Option<String>,
     status: Mutex<Status>,
     changed: Condvar,
 }
@@ -55,6 +57,7 @@ impl Task {
             if STOPPING.load(Ordering::Acquire) || lock(&self.status).flag == "cancel" {
                 return Err("Cancelled".into());
             }
+            let interactive = lock(&self.status).interactive;
             let mut ahead = false;
             let mut active = 0;
             let mut before = true;
@@ -64,17 +67,19 @@ impl Task {
                     continue;
                 }
                 let s = lock(&t.status);
-                if s.done.is_some() {
+                if s.done.is_some() || s.interactive != interactive {
                     continue;
                 }
                 if s.admitted.is_some() {
                     active += 1
-                } else if before && t.heavy == self.heavy {
+                } else if before && t.heavy == self.heavy && t.resource == self.resource {
                     ahead = true
                 }
             }
-            if active < 2 && !ahead {
-                if let Some(p) = capacity::try_acquire(self.heavy)? {
+            if active < crate::installation::get().local && !ahead {
+                if let Some(p) =
+                    capacity::try_acquire(self.heavy, interactive, self.resource.as_deref())?
+                {
                     let mut s = lock(&self.status);
                     if s.flag == "cancel" || STOPPING.load(Ordering::Acquire) {
                         return Err("Cancelled".into());
@@ -91,13 +96,19 @@ impl Task {
     }
     fn position(&self) -> usize {
         let jobs = lock(&JOBS);
+        let interactive = lock(&self.status).interactive;
         let mut pos = 1;
         for (_, t) in jobs.iter() {
             if std::ptr::eq(self, t.as_ref()) {
                 break;
             }
             let s = lock(&t.status);
-            if t.heavy == self.heavy && s.admitted.is_none() && s.done.is_none() {
+            if t.heavy == self.heavy
+                && t.resource == self.resource
+                && s.interactive == interactive
+                && s.admitted.is_none()
+                && s.done.is_none()
+            {
                 pos += 1;
             }
         }
@@ -176,8 +187,73 @@ impl Task {
         limit: Duration,
         short: bool,
     ) -> Result<(), String> {
-        let _permit = self.admit()?;
+        let mut permit = self.admit()?;
         let deadline = Instant::now() + limit;
+        if !lock(&self.status).interactive {
+            return self.run(cwd, command, limit, short, deadline);
+        }
+        // The admission thread owns the Windows mutex. A running command
+        // cannot be paused or replayed to switch quotas.
+        thread::scope(|scope| {
+            let handle = scope.spawn(|| {
+                struct Completion<'a>(&'a Task);
+                impl Drop for Completion<'_> {
+                    fn drop(&mut self) {
+                        let mut s = lock(&self.0.status);
+                        s.exited = true;
+                        self.0.changed.notify_all();
+                    }
+                }
+                let _guard = Completion(self);
+                self.run(cwd, command, limit, short, deadline)
+            });
+            let s = self
+                .changed
+                .wait_while(lock(&self.status), |s| {
+                    !s.promoted && !s.exited && s.done.is_none()
+                })
+                .unwrap_or_else(|e| e.into_inner());
+            let transfer = s.promoted && !s.exited && s.done.is_none();
+            drop(s);
+            if transfer {
+                let mut jobs = lock(&JOBS);
+                loop {
+                    let busy = jobs
+                        .iter()
+                        .filter(|(_, t)| {
+                            let s = lock(&t.status);
+                            !s.interactive && s.admitted.is_some() && s.done.is_none()
+                        })
+                        .count();
+                    let mut s = lock(&self.status);
+                    if s.done.is_some() || s.exited {
+                        break;
+                    }
+                    if busy < crate::installation::get().local && permit.promote() {
+                        s.interactive = false;
+                        CHANGED.notify_all();
+                        break;
+                    }
+                    drop(s);
+                    jobs = CHANGED
+                        .wait_timeout(jobs, Duration::from_millis(50))
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0;
+                }
+            }
+            handle
+                .join()
+                .map_err(|_| "Foreground worker stopped".to_string())?
+        })
+    }
+    fn run(
+        &self,
+        cwd: &str,
+        command: &str,
+        limit: Duration,
+        short: bool,
+        deadline: Instant,
+    ) -> Result<(), String> {
         if short {
             if let Some(cmd) = quick_git::command(cwd, command) {
                 let mut s = lock(&self.status);
@@ -261,6 +337,11 @@ impl Task {
         }
         if promote && s.done.is_none() {
             s.promoted = true;
+            if s.admitted.is_none() {
+                s.interactive = false;
+            }
+            self.changed.notify_all();
+            CHANGED.notify_all();
         }
         let code = s
             .done
@@ -275,7 +356,7 @@ impl Task {
         let mut result = json!({"mode":s.mode,"shell":self.shell,"pid":s.pid,"running":s.done.is_none(),
             "exit_code":code,"stdout":s.out.text(),"stderr":stderr,"truncated":s.upstream_cut||s.out.cut()||s.err.cut(),
             "upstream_truncated":s.upstream_cut,"timed_out":s.flag=="timeout","cancelled":s.flag=="cancel",
-            "queued":queued,"promoted":s.promoted,"class":if self.heavy{"heavy"}else{"light"},
+            "interactive":s.interactive,"queued":queued,"promoted":s.promoted,"class":if self.heavy{"heavy"}else{"light"},
             "queue_ms":ms(s.admitted.unwrap_or(end).saturating_duration_since(self.started)),
             "elapsed_ms":ms(end.saturating_duration_since(self.started))});
         drop(s);
@@ -297,12 +378,15 @@ pub(super) fn submit(
     foreground: Option<Duration>,
 ) -> Reply {
     let key = Uuid::new_v4().simple().to_string();
+    let work = capacity::classify(command);
     let task = Arc::new(Task {
         started: Instant::now(),
         shell,
-        heavy: capacity::heavy(command),
+        heavy: work.heavy,
+        resource: work.godot.then(|| capacity::resource(cwd)),
         status: Mutex::new(Status {
             mode: "isolated",
+            interactive: foreground.is_some() && !work.heavy,
             ..Default::default()
         }),
         changed: Condvar::new(),
@@ -398,6 +482,20 @@ pub(super) fn job(args: &Value) -> Reply {
         false,
     );
     status["job_id"] = json!(key);
+    if args.get("cursor").is_some() {
+        let s = lock(&task.status);
+        for (name, log) in [("stdout", &s.out), ("stderr", &s.err)] {
+            let offset = args["cursor"]
+                .get(name)
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let page = log.page(&json!({"offset":offset,"length":16384}))?;
+            status[name] = page["text"].clone();
+            status["cursor"][name] = page["next_offset"].clone();
+            status["has_more"][name] = page["has_more"].clone();
+            status["truncated"] = json!(status["truncated"] == true || page["truncated"] == true);
+        }
+    }
     Ok(status)
 }
 

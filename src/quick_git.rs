@@ -140,16 +140,18 @@ pub fn command(cwd: &str, cmd: &str) -> Option<Command> {
     }
     let mut git = Command::new(GIT);
     git.current_dir(cwd)
-        .env_clear()
-        .env("SystemRoot", std::env::var_os("SystemRoot")?)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "NUL")
+        .env_remove("GIT_EXTERNAL_DIFF")
+        .env_remove("GIT_DIFF_OPTS")
+        .env_remove("GIT_CONFIG_COUNT")
+        .env_remove("GIT_CONFIG_PARAMETERS")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_ALLOW_PROTOCOL", "")
         .env("LC_ALL", "C.UTF-8")
         .args(["--no-pager", "--no-optional-locks", "--no-lazy-fetch"]);
     for setting in [
         "core.fsmonitor=false",
+        "core.untrackedCache=false",
+        "core.quotePath=false",
         "core.hooksPath=NUL",
         "color.ui=false",
         "color.status=false",

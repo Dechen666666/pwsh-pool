@@ -3,12 +3,13 @@ mod acceptance;
 mod broker;
 mod capacity;
 mod compact;
+mod installation;
 mod logbook;
 mod quick_git;
 mod wait;
 
 fn compact_mode() -> bool {
-    std::env::args_os().skip(1).any(|arg| arg == "--compact")
+    std::env::args_os().len() == 1 || std::env::args_os().skip(1).any(|arg| arg == "--compact")
 }
 mod auto_graph;
 mod bridge;
@@ -235,6 +236,7 @@ fn request(mut msg: Value) {
             if args.is_object() && shape["properties"].get("agent_id").is_some() {
                 if let Some(agent) = params["_meta"]["agent_id"]
                     .as_str()
+                    .or_else(|| params["_meta"]["agentId"].as_str())
                     .filter(|id| !id.trim().is_empty() && id.len() <= 128)
                 {
                     args["agent_id"] = json!(agent);
@@ -294,6 +296,7 @@ fn receive(mut stream: impl BufRead) -> io::Result<()> {
 }
 
 fn main() -> io::Result<()> {
+    installation::load()?;
     if broker::entry()? {
         return Ok(());
     }

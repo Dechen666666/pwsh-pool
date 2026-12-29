@@ -28,7 +28,7 @@ pub fn extend(tools: &mut Vec<Value>) {
 const EXTENSIONS: &str = r##"[
   {
     "name": "graph_lookup",
-    "description": "Find symbols and relations in a configured project. Static candidates need confirmation.",
+    "description": "Find static symbols and relations. Pass cwd for automatic local Graphify discovery. If omitted, use configured or launch workspace.",
     "inputSchema": {
       "type": "object",
       "required": [
@@ -36,6 +36,7 @@ const EXTENSIONS: &str = r##"[
       ],
       "additionalProperties": false,
       "properties": {
+        "cwd": {"type":"string","minLength":3,"maxLength":1024},
         "query": {
           "type": "string",
           "minLength": 1,

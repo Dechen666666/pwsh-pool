@@ -1,5 +1,6 @@
 //! Bounded JSON-RPC transport for native and composite stdio tools.
 mod acceptance;
+mod auto_graph;
 mod bridge;
 mod checks;
 mod context;
@@ -255,6 +256,21 @@ fn receive(mut stream: impl BufRead) -> io::Result<()> {
 }
 
 fn main() -> io::Result<()> {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--index")) {
+        let cwd = std::env::args_os()
+            .nth(2)
+            .map(PathBuf::from)
+            .unwrap_or(std::env::current_dir()?);
+        let graph = auto_graph::fetch(&cwd, std::time::Duration::from_secs(105))
+            .map_err(io::Error::other)?;
+        println!(
+            "{}",
+            json!({"engine":graph["engine"], "indexed_files":graph["indexed_files"],
+            "input_files":graph["input_files"], "partial":graph["partial"],
+            "nodes":graph["nodes"].as_array().map(Vec::len), "links":graph["links"].as_array().map(Vec::len)})
+        );
+        return Ok(());
+    }
     if std::env::args().nth(1).as_deref() == Some("--assist") {
         let event: Value = serde_json::from_reader(io::stdin().lock().take(LIMIT))?;
         if let Some(response) = skills::hook(&event) {
@@ -272,6 +288,7 @@ fn main() -> io::Result<()> {
         }
         return Ok(());
     }
+    auto_graph::remember_cwd();
     std::env::set_current_dir(assets())?;
     shell::warm();
     bridge::schedule();

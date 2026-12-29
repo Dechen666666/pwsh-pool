@@ -623,7 +623,8 @@ pub fn run(name: &str, a: &Value) -> Res<Value> {
         &a["cwd"],
         if name == "parallel_batch" { 512 } else { 1024 },
     )?)?;
-    let graph_allowed = project().is_some_and(|base| relative(&cwd, &base).is_some());
+    let graph_allowed = project().is_some_and(|base| relative(&cwd, &base).is_some())
+        || crate::auto_graph::available(std::path::Path::new(&cwd)).is_some();
     workflow(
         name,
         a,
@@ -631,6 +632,11 @@ pub fn run(name: &str, a: &Value) -> Res<Value> {
         &|tool, args| {
             if tool == "graph_lookup" && !graph_allowed {
                 return Err("Graph outside project".into());
+            }
+            if tool == "graph_lookup" {
+                let mut bound = args.clone();
+                bound["cwd"] = a["cwd"].clone();
+                return crate::runtime::inner(tool, &bound);
             }
             crate::runtime::inner(tool, args)
         },

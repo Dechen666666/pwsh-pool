@@ -49,8 +49,7 @@ fn primitive(name: &str, a: &Value, internal: bool) -> Reply {
         if internal {
             metrics::sent();
         }
-        crate::bridge::schedule();
-        return graph::lookup(a);
+        return graph::lookup(a, internal);
     }
     if let Err(why) = guard::before(name, a) {
         return Ok(json!({"ok":false,"executed":false,"focus":why}));
@@ -63,7 +62,13 @@ fn primitive(name: &str, a: &Value, internal: bool) -> Reply {
     if let Ok(v) = &mut result {
         guard::display(name, a, v);
         if name == "batch_edit" && v["verified"] == true {
-            crate::bridge::schedule();
+            if let Some(cwd) = a["cwd"].as_str().map(std::path::Path::new) {
+                if graph::uses_configured_game(cwd) {
+                    crate::bridge::schedule();
+                } else {
+                    crate::auto_graph::changed(cwd);
+                }
+            }
         }
     }
     result

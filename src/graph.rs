@@ -565,7 +565,16 @@ fn search(graph: &Graph, term: &str, scope: &str, limit: usize) -> Value {
         "root":"game/","engine":obj["engine"],"note":"Static candidates only. Confirm relevant lines."})
 }
 
-pub fn lookup(a: &Value) -> Result<Value, String> {
+pub fn uses_configured_game(cwd: &Path) -> bool {
+    let Ok(game) = game() else { return false };
+    let Ok(actual) = cwd.canonicalize() else {
+        return false;
+    };
+    game.canonicalize()
+        .is_ok_and(|dir| actual.starts_with(&dir) || dir.parent() == Some(actual.as_path()))
+}
+
+pub fn lookup(a: &Value, internal: bool) -> Result<Value, String> {
     let query = a["query"]
         .as_str()
         .filter(|v| v.chars().count() <= 120)
@@ -586,19 +595,49 @@ pub fn lookup(a: &Value) -> Result<Value, String> {
         .ok_or("invalid scope")?
         .replace('\\', "/")
         .to_lowercase();
-    let scope = scope
-        .strip_prefix("game/")
-        .unwrap_or(&scope)
-        .trim_matches('/');
+    let cwd = match a.get("cwd") {
+        Some(v) => PathBuf::from(v.as_str().ok_or("Invalid graph cwd")?),
+        None => crate::auto_graph::default_root()?,
+    };
+    let specific = uses_configured_game(&cwd);
+    let scope = if specific {
+        scope.strip_prefix("game/").unwrap_or(&scope)
+    } else {
+        &scope
+    };
+    let scope = scope.trim_matches('/');
     if !scope.is_empty() && !safe_relative(scope) {
         return Err("invalid scope".into());
     }
-    Ok(search(
-        active_graph()?.as_ref(),
-        term,
-        scope,
-        limit as usize,
-    ))
+    if specific {
+        crate::bridge::schedule();
+        return Ok(search(
+            active_graph()?.as_ref(),
+            term,
+            scope,
+            limit as usize,
+        ));
+    }
+    let wait = std::time::Duration::from_millis(if internal { 380 } else { 4000 });
+    let doc = crate::auto_graph::fetch(&cwd, wait)?;
+    static AUTO: Mutex<Option<Arc<Graph>>> = Mutex::new(None);
+    let graph = {
+        let mut slot = AUTO
+            .lock()
+            .map_err(|_| "Automatic graph cache unavailable")?;
+        if slot.as_ref().is_none_or(|g| !Arc::ptr_eq(&g.doc, &doc)) {
+            *slot = Some(Arc::new(Graph {
+                doc: doc.clone(),
+                index: OnceLock::new(),
+            }));
+        }
+        slot.as_ref().unwrap().clone()
+    };
+    let mut result = search(&graph, term, scope, limit as usize);
+    for field in ["root", "input_files", "indexed_files", "partial"] {
+        result[field] = doc[field].clone();
+    }
+    Ok(result)
 }
 
 #[cfg(test)]

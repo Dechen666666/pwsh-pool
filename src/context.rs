@@ -438,6 +438,10 @@ impl Evidence {
     }
 
     fn confirm(&mut self, req: &Request<'_>, graph: &Value, call: &mut Call<'_>) -> Res<()> {
+        if graph["partial"] == true {
+            self.warn("graph does not cover all source files");
+            self.partial = true;
+        }
         let (requested, exact) = candidates(req, graph);
         if requested.is_empty() {
             return Ok(());
@@ -559,7 +563,7 @@ impl Evidence {
     fn collect(&mut self, req: &Request<'_>, deadline: Instant, call: &mut Call<'_>) -> Res<()> {
         if let Some(game) = &req.game {
             let scope = relative(&req.target, game).ok_or("invalid scope")?;
-            let args = json!({"query":req.query, "scope":scope, "limit":100});
+            let args = json!({"query":req.query, "scope":scope, "limit":100, "cwd":req.cwd});
             let lookup = call("graph_lookup", &args);
             match lookup {
                 Ok(graph) if !failed(&graph) => {
@@ -614,7 +618,12 @@ impl Evidence {
 type Call<'a> = dyn FnMut(&str, &Value) -> Res<Value> + 'a;
 
 fn pack(a: &Value, project: Option<&str>, invoke: &mut Call<'_>) -> Res<Value> {
-    let request = Request::parse(a, project)?;
+    let mut request = Request::parse(a, project)?;
+    if request.game.is_none() && !request.symbols {
+        if let Some(dir) = crate::auto_graph::available(std::path::Path::new(request.cwd)) {
+            request.game = Some(root(&dir.to_string_lossy())?);
+        }
+    }
     let mut evidence = Evidence::new();
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut call = |tool: &str, args: &Value| {
@@ -640,7 +649,8 @@ fn pack(a: &Value, project: Option<&str>, invoke: &mut Call<'_>) -> Res<Value> {
 }
 
 pub fn run(a: &Value) -> Res<Value> {
-    pack(a, project().as_deref(), &mut crate::runtime::inner)
+    let configured = project().filter(|_| crate::graph::game().is_ok());
+    pack(a, configured.as_deref(), &mut crate::runtime::inner)
 }
 
 #[cfg(test)]

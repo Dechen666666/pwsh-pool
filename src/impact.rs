@@ -61,7 +61,7 @@ pub fn run(a: &Value) -> Result<Value, String> {
         .collect::<Result<_, _>>()?;
     let names: BTreeSet<_> = strings(a, "symbols", 16)?
         .into_iter()
-        .map(str::trim)
+        .map(|name| name.trim().trim_end_matches("()"))
         .collect();
     let mut tests: BTreeSet<_> = strings(a, "available", 512)?
         .into_iter()
@@ -82,8 +82,15 @@ pub fn run(a: &Value) -> Result<Value, String> {
         return Err("Expected paths or nonempty symbols".into());
     }
 
+    let input = Path::new(a["cwd"].as_str().ok_or("Expected cwd")?);
     let graph = if game {
         crate::graph::data().ok()
+    } else if crate::auto_graph::available(input)
+        .and_then(|p| p.canonicalize().ok())
+        .as_ref()
+        == Some(&cwd)
+    {
+        crate::auto_graph::fetch(input, std::time::Duration::from_millis(380)).ok()
     } else {
         None
     };
@@ -91,7 +98,11 @@ pub fn run(a: &Value) -> Result<Value, String> {
     if a.get("available").is_none() {
         for node in graph["nodes"].as_array().into_iter().flatten() {
             if let Some(p) = node["source_file"].as_str().and_then(graph_path) {
-                if p.starts_with("tests/") && p.ends_with(".gd") {
+                if p.starts_with("tests/")
+                    || p.contains("/tests/")
+                    || p.contains(".test.")
+                    || p.contains(".spec.")
+                {
                     tests.insert(p);
                 }
             }
@@ -110,6 +121,9 @@ fn report(
     game: bool,
 ) -> Value {
     let mut impact = analyze(graph, paths, names, depth);
+    if graph["partial"] == true {
+        impact["uncertain"] = json!(true);
+    }
     // Match against every affected file before bounding the response.
     let mut selection = select(&impact, &tests, required);
     let mut omitted = BTreeMap::new();
@@ -165,7 +179,10 @@ fn index(graph: &Value) -> Vec<Node<'_>> {
         };
         let node = Node {
             path,
-            label: row["label"].as_str().unwrap_or_default(),
+            label: row["label"]
+                .as_str()
+                .unwrap_or_default()
+                .trim_end_matches("()"),
             incoming: Vec::new(),
             outgoing: Vec::new(),
         };

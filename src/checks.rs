@@ -236,6 +236,9 @@ fn summary(b: &Value) -> Value {
     for k in [
         "exit_code",
         "running",
+        "queued",
+        "queue_position",
+        "promoted",
         "timed_out",
         "cancelled",
         "truncated",
@@ -336,6 +339,10 @@ fn edit(a: &Value, mut call: impl FnMut(&str, &Value) -> Reply) -> Reply {
     let test = match check {
         Ok(v) => v,
         Err(e) => {
+            if out.get("job_id").is_none() && crate::recovery::job_capacity(&e) {
+                out["error"] = json!(e);
+                return status(out, "check_not_executed");
+            }
             out["check_started"] = json!(out.get("job_id").map(|_| true));
             out["error"] = Value::String(e.chars().take(300).collect());
             return status(out, "check_unknown");
@@ -363,7 +370,7 @@ fn edit(a: &Value, mut call: impl FnMut(&str, &Value) -> Reply) -> Reply {
 }
 
 fn unknown(id: &str, reason: &str) -> Value {
-    json!({"job_id":id,"status":"unknown","reason":reason})
+    json!({"job_id":id,"status":"unknown","reason":reason,"verified":false})
 }
 
 fn decode(id: &str, b: &Value, mut quota: usize) -> Value {
@@ -373,6 +380,9 @@ fn decode(id: &str, b: &Value, mut quota: usize) -> Value {
     let mut row = json!({"job_id":id});
     for k in [
         "running",
+        "queued",
+        "queue_position",
+        "promoted",
         "exit_code",
         "timed_out",
         "cancelled",
@@ -402,35 +412,47 @@ fn decode(id: &str, b: &Value, mut quota: usize) -> Value {
             }
         }
     }
-    let state = if flagged(&row["cancelled"]) || flagged(&row["timed_out"]) {
-        "failed"
-    } else if b["ok"] == false || b["executed"] == false || flagged(&b["error"]) {
-        row["reason"] = json!("status_request_failed");
-        "unknown"
-    } else if row["running"] == true {
-        "running"
-    } else if !row["exit_code"].is_i64() {
-        row["reason"] = json!("no_exit_code");
-        "unknown"
-    } else if row["exit_code"] != 0 {
-        "failed"
-    } else if flagged(&row["skipped"]) || flagged(&row["truncated"]) {
-        "partial"
-    } else if !successful(b) {
-        "failed"
+    // A collector-side clip must not hide a failure marker in the native output.
+    let (state, reason) = if flagged(&b["cancelled"]) {
+        ("failed", "cancelled")
+    } else if flagged(&b["timed_out"]) {
+        ("failed", "timed_out")
+    } else if b["executed"] == false {
+        ("unknown", "not_executed")
+    } else if b["running"] == true && b["ok"] != false && !flagged(&b["error"]) {
+        ("running", "")
+    } else if b["running"] != true && b["exit_code"].as_i64().is_some_and(|n| n != 0) {
+        ("failed", "nonzero_exit")
+    } else if b["ok"] == false || flagged(&b["error"]) {
+        ("unknown", "status_request_failed")
+    } else if b["exit_code"] != 0 {
+        ("unknown", "no_exit_code")
+    } else if flagged(&b["skipped"]) {
+        ("partial", "skipped")
+    } else if !flagged(&b["truncated"]) && !successful(b) {
+        ("failed", "failure_output")
+    } else if flagged(&b["truncated"]) || flagged(&row["truncated"]) {
+        ("partial", "output_truncated")
+    } else if flagged(&b["stderr"]) {
+        ("partial", "diagnostics")
     } else {
-        "completed"
+        ("completed", "")
     };
     row["status"] = json!(state);
+    row["verified"] = json!(state == "completed");
+    if matches!(state, "completed" | "partial" | "failed") {
+        row["process_succeeded"] =
+            json!(b["exit_code"] == 0 && !flagged(&b["cancelled"]) && !flagged(&b["timed_out"]));
+    }
+    if !reason.is_empty() {
+        row["reason"] = json!(reason);
+    }
     row
 }
 
 fn one(id: &str, deadline: Instant, quota: usize, call: Call) -> Value {
-    let left = deadline.saturating_duration_since(Instant::now());
-    if left < Duration::from_millis(2) {
-        return unknown(id, "budget_exhausted");
-    }
-    let wait = left - (left / 4).min(Duration::from_millis(200));
+    // Even a zero budget permits a nonblocking snapshot of each remaining job.
+    let wait = deadline.saturating_duration_since(Instant::now());
     let args = json!({"job_id":id,"action":"status","wait_ms":wait.as_millis() as u64});
     match call("job", &args) {
         Ok(body) => decode(id, &body, quota),
@@ -461,7 +483,7 @@ fn collect(a: &Value, call: Call) -> Reply {
         }
         ids.push(id);
     }
-    let wait = number(a, "wait_ms", 10000, 100, 20000)?;
+    let wait = number(a, "wait_ms", 10000, 0, 120000)?;
     let parallel = number(a, "max_parallel", 2, 1, 2)? as usize;
     let quota = number(a, "max_chars", 12000, 1024, 32768)? as usize / ids.len();
     let start = Instant::now();
@@ -496,8 +518,10 @@ fn collect(a: &Value, call: Call) -> Reply {
             .or_insert(0usize) += 1;
     }
     let truncated = rows.iter().any(|r| flagged(&r["truncated"]));
+    let ok = !counts.contains_key("failed") && !counts.contains_key("unknown");
+    let verified = counts.get("completed") == Some(&ids.len());
     Ok(
-        json!({"ok":counts.get("completed")==Some(&ids.len()),"jobs":rows,"counts":counts,
+        json!({"ok":ok,"verified":verified,"jobs":rows,"counts":counts,
         "elapsed_ms":start.elapsed().as_secs_f64()*1000.0,"truncated":truncated}),
     )
 }
@@ -624,6 +648,56 @@ mod tests {
             assert_eq!(result["job_id"], "j");
             assert_eq!(result["status"], expected);
         }
+    }
+
+    #[test]
+    fn v5_job_output_limits_do_not_fail_the_process_or_verify_the_check() {
+        let result = collect(
+            &json!({"job_ids":["clipped","native","clean"],"max_chars":1024}),
+            |_, args| match args["job_id"].as_str().unwrap() {
+                "clipped" => Ok(json!({"exit_code":0,"stdout":"图".repeat(600)})),
+                "native" => Ok(json!({"exit_code":0,"truncated":true})),
+                _ => Ok(json!({"exit_code":0})),
+            },
+        )
+        .unwrap();
+        assert_eq!(result["ok"], true);
+        assert_eq!(result["verified"], false);
+        assert_eq!(result["counts"]["partial"], 2);
+        for row in &result["jobs"].as_array().unwrap()[..2] {
+            assert_eq!(row["process_succeeded"], true);
+            assert_eq!(row["verified"], false);
+            assert_eq!(row["reason"], "output_truncated");
+        }
+        assert_eq!(result["jobs"][2]["verified"], true);
+        let bad = json!({"ok":false,"exit_code":1,"truncated":true});
+        assert_eq!(decode("x", &bad, 80)["status"], "failed");
+    }
+
+    #[test]
+    fn v5_job_poll_preserves_queue_and_promotion_and_bounds_the_wait() {
+        let result = collect(&json!({"job_ids":["q","p"],"wait_ms":0}), |name, args| {
+            assert_eq!(name, "job");
+            assert_eq!(args["wait_ms"], 0);
+            match args["job_id"].as_str().unwrap() {
+                "q" => Ok(json!({"running":true,"queued":true,"queue_position":2})),
+                _ => Ok(json!({"running":true,"promoted":true})),
+            }
+        })
+        .unwrap();
+        assert_eq!(result["counts"]["running"], 2);
+        assert_eq!(result["verified"], false);
+        assert_eq!(result["jobs"][0]["queued"], true);
+        assert_eq!(result["jobs"][0]["queue_position"], 2);
+        assert_eq!(result["jobs"][1]["promoted"], true);
+        let args = json!({"job_ids":["a","b"],"wait_ms":120000,"max_parallel":1});
+        collect(&args, |_, a| {
+            let max = if a["job_id"] == "a" { 60000 } else { 120000 };
+            assert!(a["wait_ms"].as_u64().unwrap() <= max);
+            Ok(json!({"running":true}))
+        })
+        .unwrap();
+        assert!(collect(&json!({"job_ids":["a"],"wait_ms":120001}), |_, _| panic!()).is_err());
     }
 
     #[test]

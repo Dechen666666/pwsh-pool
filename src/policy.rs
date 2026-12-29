@@ -27,13 +27,24 @@ use windows_sys::Win32::{
 const GIT: &str = r"C:\Program Files\Git\cmd\git.exe";
 const PANEL: &str = "e:/workspaces/panel";
 const TOOLS: &str = "e:/workspaces/tools";
-const EXT: &str = "py pyi js jsx mjs cjs ts tsx mts cts vue svelte gd gdshader c cc cpp cxx h hh hpp cs java kt kts swift go rs rb php lua sh bash ps1 sql html htm css scss sass less dart scala r m mm zig ex exs";
+const EXT: &str = "py pyi js jsx mjs cjs ts tsx mts cts vue svelte gd gdshader gdshaderinc tscn tres md c cc cpp cxx h hh hpp cs java kt kts swift go rs rb php lua sh bash ps1 sql html htm css scss sass less dart scala r m mm zig ex exs";
 const EXCLUDED: &str = "node_modules target dist build vendor __pycache__ venv coverage secrets credentials keys private";
 
-static SPECIAL: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-    r"(?i)(^|[._-])(credentials?|secrets?|tokens?|passwords?|auth|id_rsa|id_ed25519|env|config|settings|key|private|passwd|hooks?)([._-]|$)"
-).unwrap()
+static SENSITIVE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?i)(^|[._\s-])(credentials?|secrets|tokens?|passwords?|auth|id_rsa|id_ed25519|",
+        r"env|keys?|apikeys?|accesskeys?|private|passwd|hooks?)([._\s-]|$)"
+    ))
+    .unwrap()
+});
+static CONFIG_WORD: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)(^|[._\s-])(secret|config|settings)([._\s-]|$)").unwrap());
+static RULE_DOC: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?i)^(agents?|claude|gemini|skill|rules|copilot-instructions|instructions|memory)",
+        r"(\..+)?\.md$"
+    ))
+    .unwrap()
 });
 static WRITE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
@@ -111,6 +122,30 @@ fn reserved(part: &str) -> bool {
         })
 }
 
+// Permit config-like words only inside snake_case source identifiers.
+// Leave directories, standalone names, environment variants and data files protected.
+fn compound_source(filename: &str) -> bool {
+    let Some((stem, ext)) = filename.rsplit_once('.') else {
+        return false;
+    };
+    if matches!(ext, "md" | "tscn" | "tres") || !stem.contains('_') {
+        return false;
+    }
+    let mut markers = 0;
+    for word in stem.split('_') {
+        match word {
+            // Suffixes such as jwt_secret are credentials even in source files.
+            "secret" if !stem.starts_with("secret_") => return false,
+            "secret" | "config" | "settings" => markers += 1,
+            "" | "api" | "client" | "app" | "db" | "database" | "local" | "dev" | "development"
+            | "prod" | "production" | "staging" | "default" | "user" | "value" => return false,
+            _ if !word.chars().all(char::is_alphanumeric) => return false,
+            _ => (),
+        }
+    }
+    markers == 1
+}
+
 pub fn validate(name: &str) -> Result<(), String> {
     let extension = name.rsplit_once('.').map_or("", |(_, ext)| ext);
     if name.chars().count() > 768
@@ -120,12 +155,21 @@ pub fn validate(name: &str) -> Result<(), String> {
     {
         return Err("expected supported source relative to Git root using /".into());
     }
-    for part in name.split('/') {
-        if part.starts_with('.') || reserved(part) || excluded(part) || SPECIAL.is_match(part) {
+    let mut parts = name.split('/').peekable();
+    while let Some(part) = parts.next() {
+        if part.starts_with('.') || reserved(part) || excluded(part) || SENSITIVE.is_match(part) {
             return Err("excluded path".into());
+        }
+        if CONFIG_WORD.is_match(part)
+            && (parts.peek().is_some() || !compound_source(&part.to_ascii_lowercase()))
+        {
+            return Err("protected configuration".into());
         }
     }
     let filename = name.rsplit('/').next().unwrap_or("").to_ascii_lowercase();
+    if RULE_DOC.is_match(&filename) || filename.ends_with(".instructions.md") {
+        return Err("protected tool instructions".into());
+    }
     if ["vite.config", "webpack.config", "rollup.config"]
         .iter()
         .any(|p| filename.starts_with(*p))
@@ -591,6 +635,67 @@ mod tests {
         }
         for n in ["main.py", "src/中文.gd", "workers/step.cpp", "math.R"] {
             assert!(validate(n).is_ok(), "{n}");
+        }
+    }
+
+    #[test]
+    fn ordinary_sources_and_text_assets_share_routing() {
+        for name in [
+            "src/settings_service.gd",
+            "game/secret_voyage.gd",
+            "time_config.gd",
+            "src/settings_service.rs",
+            "src/TIME_CONFIG.TS",
+            "water.gdshaderinc",
+            "scenes/主船.TSCN",
+            "assets/mood.tres",
+            "docs/变更说明.md",
+        ] {
+            assert!(validate(name).is_ok(), "{name}");
+            assert!(source_name(Path::new(name)), "{name}");
+            assert!(scripted_write(&format!("echo x > {name}")), "{name}");
+        }
+    }
+
+    #[test]
+    fn compound_names_do_not_relax_protected_paths_or_data() {
+        for name in [
+            "settings.gd",
+            "secret.rs",
+            "config.ts",
+            "settings_local.py",
+            "config_prod.js",
+            "client_secret.ts",
+            "jwt_secret.ts",
+            "api_secret.gd",
+            "auth_settings_service.gd",
+            "time_config_token.gd",
+            "secret_private_key.gd",
+            "secret_voyage.credentials.gd",
+            "secret_voyage/config_service.gd",
+            "config/settings_service.gd",
+            "keys/time_config.gd",
+            "settings_service.md",
+            "secret_voyage.tscn",
+            "time_config.tres",
+            "api_keys.md",
+            "server credentials.md",
+            "project.godot",
+            "export_presets.cfg",
+            "docs/AGENTS.md",
+            "agents.override.MD",
+            "CLAUDE.md",
+            "sub/Claude.local.md",
+            "skills/foo/SKILL.md",
+            "GEMINI.md",
+            "copilot-instructions.md",
+            "rules/backend.instructions.md",
+            ".codex/notes.md",
+            "../time_config.gd",
+            "NUL.md",
+            "x:stream.tres",
+        ] {
+            assert!(validate(name).is_err(), "{name}");
         }
     }
 

@@ -1,0 +1,406 @@
+//! Bounded, per-connection job table. Admission is FIFO within each resource
+//! class, so a busy heavy lane cannot block an available light permit.
+use super::*;
+use crate::{capacity, logbook::Log, quick_git};
+const MAX_JOBS: usize = 64;
+static JOBS: Mutex<VecDeque<(String, Arc<Task>)>> = Mutex::new(VecDeque::new());
+static CHANGED: Condvar = Condvar::new();
+
+#[derive(Default)]
+struct Status {
+    out: Log,
+    err: Log,
+    upstream_cut: bool,
+    active: Option<Tree>,
+    pid: Option<u32>,
+    mode: &'static str,
+    admitted: Option<Instant>,
+    promoted: bool,
+    exited: bool,
+    done: Option<(Instant, i32)>,
+    flag: &'static str,
+}
+pub(super) struct Task {
+    started: Instant,
+    shell: &'static str,
+    heavy: bool,
+    status: Mutex<Status>,
+    changed: Condvar,
+}
+
+impl Task {
+    pub(super) fn bind(&self, proc: &Process, mode: &'static str) -> Result<(), String> {
+        let mut s = lock(&self.status);
+        if s.flag == "cancel" || STOPPING.load(Ordering::Acquire) {
+            return Err("Cancelled".into());
+        }
+        s.pid = Some(proc.child.id());
+        s.mode = mode;
+        s.active = Some(proc.tree.clone());
+        Ok(())
+    }
+    pub(super) fn unbind(&self, finished: bool) {
+        let mut s = lock(&self.status);
+        s.active = None;
+        s.exited = finished;
+    }
+    pub(super) fn record(&self, out: Log, err: Log) {
+        let mut s = lock(&self.status);
+        s.out = out;
+        s.err = err;
+    }
+    fn admit(&self) -> Result<capacity::Permit, String> {
+        let mut jobs = lock(&JOBS);
+        loop {
+            if STOPPING.load(Ordering::Acquire) || lock(&self.status).flag == "cancel" {
+                return Err("Cancelled".into());
+            }
+            let mut ahead = false;
+            let mut active = 0;
+            let mut before = true;
+            for (_, t) in jobs.iter() {
+                if std::ptr::eq(self, t.as_ref()) {
+                    before = false;
+                    continue;
+                }
+                let s = lock(&t.status);
+                if s.done.is_some() {
+                    continue;
+                }
+                if s.admitted.is_some() {
+                    active += 1
+                } else if before && t.heavy == self.heavy {
+                    ahead = true
+                }
+            }
+            if active < 2 && !ahead {
+                if let Some(p) = capacity::try_acquire(self.heavy)? {
+                    let mut s = lock(&self.status);
+                    if s.flag == "cancel" || STOPPING.load(Ordering::Acquire) {
+                        return Err("Cancelled".into());
+                    }
+                    s.admitted = Some(Instant::now());
+                    return Ok(p);
+                }
+            }
+            jobs = CHANGED
+                .wait_timeout(jobs, Duration::from_millis(75))
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+    }
+    fn position(&self) -> usize {
+        let jobs = lock(&JOBS);
+        let mut pos = 1;
+        for (_, t) in jobs.iter() {
+            if std::ptr::eq(self, t.as_ref()) {
+                break;
+            }
+            let s = lock(&t.status);
+            if t.heavy == self.heavy && s.admitted.is_none() && s.done.is_none() {
+                pos += 1;
+            }
+        }
+        pos
+    }
+    fn capture(&self, mut input: impl Read, stderr: bool) -> io::Result<()> {
+        let mut buf = [0u8; 8192];
+        loop {
+            match input.read(&mut buf) {
+                Ok(0) => return Ok(()),
+                Ok(n) => {
+                    let mut s = lock(&self.status);
+                    if stderr {
+                        s.err.push(&buf[..n])
+                    } else {
+                        s.out.push(&buf[..n])
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    fn finish(&self, code: i32, flag: &'static str) {
+        let mut s = lock(&self.status);
+        if s.flag.is_empty() {
+            s.flag = flag;
+        }
+        s.done = Some((Instant::now(), code));
+        s.active = None;
+        self.changed.notify_all();
+    }
+
+    fn drive(&self, mut proc: Process, data: &[u8], deadline: Instant) {
+        let stdout = proc.child.stdout.take();
+        let stderr = proc.child.stderr.take();
+        let (Some(stdout), Some(stderr)) = (stdout, stderr) else {
+            drop(proc);
+            self.finish(-1, "failed");
+            return;
+        };
+        let exit = thread::scope(|scope| {
+            let out = scope.spawn(|| self.capture(stdout, false));
+            let err = scope.spawn(|| self.capture(stderr, true));
+            let result = timed(&proc.tree.clone(), deadline, || {
+                if !data.is_empty() {
+                    proc.send(data)?;
+                }
+                proc.child.stdin.take();
+                let status = proc.child.wait();
+                lock(&self.status).exited = true;
+                status
+            });
+            // The direct process may leave a detached grandchild holding its
+            // stdout pipe. Close the job first, then join both drain threads.
+            drop(proc);
+            if !matches!(out.join(), Ok(Ok(()))) || !matches!(err.join(), Ok(Ok(()))) {
+                if result.is_some() {
+                    return Some(Err(io::ErrorKind::BrokenPipe.into()));
+                }
+            }
+            result
+        });
+        match exit {
+            None => self.finish(-1, "timeout"),
+            Some(Err(_)) => self.finish(-1, "failed"),
+            Some(Ok(status)) => self.finish(status.code().unwrap_or(-1), ""),
+        }
+    }
+
+    fn execute(
+        &self,
+        cwd: &str,
+        command: &str,
+        limit: Duration,
+        short: bool,
+    ) -> Result<(), String> {
+        let _permit = self.admit()?;
+        let deadline = Instant::now() + limit;
+        if short {
+            if let Some(cmd) = quick_git::command(cwd, command) {
+                let mut s = lock(&self.status);
+                if s.flag == "cancel" {
+                    return Err("Cancelled".into());
+                }
+                let proc = Process::direct(cmd, false, false)?;
+                s.active = Some(proc.tree.clone());
+                s.pid = Some(proc.child.id());
+                s.mode = "direct";
+                drop(s);
+                self.drive(proc, &[], deadline);
+                return Ok(());
+            }
+            let pipeline = if self.shell == "bash" {
+                routing::pipeline(command)
+            } else {
+                None
+            };
+            if self.shell == "powershell" || pipeline.is_some() {
+                let pool = if self.shell == "bash" {
+                    BASH.get_or_init(Pool::new)
+                } else {
+                    PS.get_or_init(Pool::new)
+                };
+                let data =
+                    routing::payload(cwd, pipeline.as_deref().unwrap_or(command), self.shell);
+                let v = pool.exchange(self.shell, &data, limit, deadline, self)?;
+                // Only a pre-execution AST rejection can fall through.
+                if v["route"] != "isolated" {
+                    let mut s = lock(&self.status);
+                    if s.out.is_empty() {
+                        s.out.push(v["stdout"].as_str().unwrap_or("").as_bytes());
+                    }
+                    if s.err.is_empty() {
+                        s.err.push(v["stderr"].as_str().unwrap_or("").as_bytes());
+                    }
+                    s.upstream_cut = v["truncated"] == true;
+                    s.exited = true;
+                    drop(s);
+                    self.finish(
+                        v["exit_code"].as_i64().unwrap_or(-1) as i32,
+                        if v["timed_out"] == true {
+                            "timeout"
+                        } else {
+                            ""
+                        },
+                    );
+                    return Ok(());
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            self.finish(-1, "timeout");
+            return Ok(());
+        }
+        let proc = if self.shell == "powershell" {
+            take_spare()?
+        } else {
+            Process::spawn(self.shell, false)?
+        };
+        self.bind(&proc, "isolated")?;
+        self.drive(proc, &routing::payload(cwd, command, self.shell), deadline);
+        Ok(())
+    }
+    fn snapshot(&self, wait: Duration, cancel: bool, promote: bool) -> Value {
+        let mut s = lock(&self.status);
+        if cancel && !s.exited && s.done.is_none() && s.flag.is_empty() {
+            s.flag = "cancel";
+            if let Some(tree) = &s.active {
+                close_tree(tree);
+            }
+            CHANGED.notify_all();
+        }
+        if !wait.is_zero() && s.done.is_none() {
+            s = self
+                .changed
+                .wait_timeout_while(s, wait, |v| v.done.is_none())
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        if promote && s.done.is_none() {
+            s.promoted = true;
+        }
+        let code = s
+            .done
+            .map(|(_, code)| if s.flag.is_empty() { code } else { -1 });
+        let end = s.done.map_or_else(Instant::now, |(time, _)| time);
+        let queued = s.done.is_none() && s.admitted.is_none();
+        let stderr = if s.err.is_empty() {
+            s.flag.to_owned()
+        } else {
+            s.err.text()
+        };
+        let mut result = json!({"mode":s.mode,"shell":self.shell,"pid":s.pid,"running":s.done.is_none(),
+            "exit_code":code,"stdout":s.out.text(),"stderr":stderr,"truncated":s.upstream_cut||s.out.cut()||s.err.cut(),
+            "upstream_truncated":s.upstream_cut,"timed_out":s.flag=="timeout","cancelled":s.flag=="cancel",
+            "queued":queued,"promoted":s.promoted,"class":if self.heavy{"heavy"}else{"light"},
+            "queue_ms":ms(s.admitted.unwrap_or(end).saturating_duration_since(self.started)),
+            "elapsed_ms":ms(end.saturating_duration_since(self.started))});
+        drop(s);
+        if queued {
+            result["queue_position"] = json!(self.position());
+        }
+        result
+    }
+    fn done(&self) -> Option<Instant> {
+        lock(&self.status).done.map(|(at, _)| at)
+    }
+}
+
+pub(super) fn submit(
+    shell: &'static str,
+    cwd: &str,
+    command: &str,
+    limit: Duration,
+    foreground: Option<Duration>,
+) -> Reply {
+    let key = Uuid::new_v4().simple().to_string();
+    let task = Arc::new(Task {
+        started: Instant::now(),
+        shell,
+        heavy: capacity::heavy(command),
+        status: Mutex::new(Status {
+            mode: "isolated",
+            ..Default::default()
+        }),
+        changed: Condvar::new(),
+    });
+    let mut jobs = lock(&JOBS);
+    let retire = if jobs.len() >= MAX_JOBS {
+        Some(
+            jobs.iter()
+                .position(|(_, t)| t.done().is_some())
+                .ok_or("Job table full")?,
+        )
+    } else {
+        None
+    };
+    let worker = task.clone();
+    let (cwd, cmd) = (cwd.to_owned(), command.to_owned());
+    thread::Builder::new()
+        .name("job".into())
+        .spawn(move || {
+            struct Wake;
+            impl Drop for Wake {
+                fn drop(&mut self) {
+                    let _guard = lock(&JOBS);
+                    CHANGED.notify_all();
+                }
+            }
+            let _wake = Wake;
+            let error = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                worker.execute(&cwd, &cmd, limit, foreground.is_some())
+            })) {
+                Ok(Ok(())) => return,
+                Ok(Err(e)) => e,
+                Err(_) => "Job worker failed; inspect effects before retrying".to_string(),
+            };
+            lock(&worker.status).err.push(error.as_bytes());
+            worker.finish(-1, "failed");
+        })
+        .map_err(|e| e.to_string())?;
+    if let Some(n) = retire {
+        jobs.remove(n);
+    }
+    jobs.push_back((key.clone(), task.clone()));
+    drop(jobs);
+    let mut result = task.snapshot(
+        foreground.unwrap_or(Duration::ZERO),
+        false,
+        foreground.is_some(),
+    );
+    if foreground.is_none() || result["running"] == true || result["truncated"] == true {
+        result["job_id"] = json!(key);
+    } else {
+        lock(&JOBS).retain(|(id, _)| *id != key);
+    }
+    Ok(result)
+}
+pub(super) fn job(args: &Value) -> Reply {
+    let key = args["job_id"].as_str().ok_or("Missing job_id")?;
+    let cancel = match args.get("action").map(Value::as_str) {
+        None | Some(Some("status" | "log")) => false,
+        Some(Some("cancel")) => true,
+        _ => return Err("Expected status, log or cancel".into()),
+    };
+    let wait = arg_num(args, "wait_ms", 0, 0, 120000)?;
+    let task = lock(&JOBS)
+        .iter()
+        .find(|(id, _)| id == key)
+        .map(|(_, task)| task.clone())
+        .ok_or("Unknown/expired job or invalid wait_ms")?;
+    if args["action"] == "log" {
+        let s = lock(&task.status);
+        let log = match args
+            .get("stream")
+            .and_then(Value::as_str)
+            .unwrap_or("stdout")
+        {
+            "stdout" => &s.out,
+            "stderr" => &s.err,
+            _ => return Err("Invalid stream".into()),
+        };
+        let mut page = log.page(args)?;
+        page["action"] = json!("log");
+        page["job_id"] = json!(key);
+        page["running"] = json!(s.done.is_none());
+        page["upstream_truncated"] = json!(s.upstream_cut);
+        if s.upstream_cut {
+            page["truncated"] = json!(true);
+        }
+        return Ok(page);
+    }
+    let mut status = task.snapshot(
+        Duration::from_millis(if cancel { 4000 } else { wait }),
+        cancel,
+        false,
+    );
+    status["job_id"] = json!(key);
+    Ok(status)
+}
+
+pub(super) fn expire() {
+    lock(&JOBS).retain(|(_, task)| task.done().is_none_or(|end| end.elapsed() <= TTL));
+}

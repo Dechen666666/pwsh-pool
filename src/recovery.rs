@@ -73,6 +73,21 @@ fn denied(detail: &str) -> bool {
     .any(|phrase| detail.contains(*phrase))
 }
 
+pub(crate) fn job_capacity(message: &str) -> bool {
+    matches!(
+        message.trim(),
+        "Job table full" | "Job queue full" | "Two long jobs already running"
+    )
+}
+
+fn truncated_output() -> Value {
+    outcome(
+        "partial",
+        "output_truncated",
+        "Exit was zero but output is incomplete. Inspect the existing job or log before claiming success. Do not rerun the command.",
+    )
+}
+
 fn jobs(body: &Value) -> Option<Value> {
     let rows = body["jobs"]
         .as_array()
@@ -86,7 +101,24 @@ fn jobs(body: &Value) -> Option<Value> {
         return Some(outcome("unknown", "job_status", WAIT));
     }
     if rows.iter().all(|row| row["status"] == "running") {
-        return Some(outcome("running", "jobs_running", WAIT));
+        let category = if rows.iter().any(|row| row["queued"] == true) {
+            "jobs_queued"
+        } else if rows.iter().any(|row| row["promoted"] == true) {
+            "jobs_promoted"
+        } else {
+            "jobs_running"
+        };
+        return Some(outcome("running", category, WAIT));
+    }
+    if rows.iter().any(|row| present(&row["truncated"]))
+        && rows.iter().all(|row| {
+            row["exit_code"] == 0
+                && (row["status"] == "completed"
+                    || (row["status"] == "partial" && present(&row["truncated"])))
+                && !any(row, &["error", "timed_out", "cancelled", "skipped"])
+        })
+    {
+        return Some(truncated_output());
     }
     if rows.iter().all(|row| row["status"] == "failed") {
         return Some(outcome(
@@ -139,6 +171,13 @@ fn write_result(name: &str, body: &Value, status: &str, detail: &str, receipt: b
     }
     if name == "edit_and_check" {
         match status {
+            "check_not_executed" if body["error"].as_str().is_some_and(job_capacity) => {
+                return outcome(
+                    "partial",
+                    "job_capacity",
+                    &format!("Collect outstanding jobs before the pending check. {CHECK}"),
+                )
+            }
             "check_running" => {
                 return outcome("running", "check_running", &format!("{WAIT} {CHECK}"))
             }
@@ -203,6 +242,15 @@ pub fn classify(tool: &str, body: &Value) -> Value {
             "Stop. Do not bypass permissions or switch channels.",
         );
     }
+    if matches!(name, "start_long" | "run_short" | "job")
+        && body["error"].as_str().is_some_and(job_capacity)
+    {
+        return outcome(
+            "blocked",
+            "job_capacity",
+            "Collect outstanding jobs on this connection. Do not resubmit while the queue is full.",
+        );
+    }
     if body["executed"] == false
         || present(&body["blocked"])
         || matches!(status, "blocked" | "not_executed")
@@ -226,6 +274,23 @@ pub fn classify(tool: &str, body: &Value) -> Value {
             "Respect cancellation and check existing effects.",
         );
     }
+    if name == "wait_for" && !any(body, &["error", "isError"]) {
+        if body["matched"] == false && body["timed_out"] == true {
+            return outcome(
+                "unknown",
+                "wait_expired",
+                "No condition matched before the deadline. Check the existing target without restarting it.",
+            );
+        }
+        if body["event"] == "job" && body["matched"] == true {
+            if body["job_timed_out"] == true {
+                return outcome("failed", "job_timeout", WAIT);
+            }
+            if body["exit_code"].is_null() {
+                return outcome("unknown", "missing_exit", WAIT);
+            }
+        }
+    }
     if present(&body["timed_out"]) || matches!(status, "timeout" | "timed_out") {
         let mut result = outcome(
             "failed",
@@ -245,8 +310,36 @@ pub fn classify(tool: &str, body: &Value) -> Value {
         ));
         return result;
     }
+    // A log page is a read. The job may still be running or may have failed.
+    if name == "job"
+        && body["action"] == "log"
+        && body["text"].is_string()
+        && body["next_offset"].is_u64()
+        && body["ok"] != false
+        && !any(body, &["error", "isError"])
+    {
+        if partial(body) || present(&body["upstream_truncated"]) {
+            return outcome(
+                "partial",
+                "log_incomplete",
+                "Some output was lost. Inspect retained pages and the original job status.",
+            );
+        }
+        return outcome(
+            "completed",
+            "log_page",
+            "Use next_offset for more output. Check status separately for the exit code.",
+        );
+    }
     if body["running"] == true || status == "running" {
-        return outcome("running", "running", WAIT);
+        let category = if body["queued"] == true {
+            "job_queued"
+        } else if body["promoted"] == true {
+            "job_promoted"
+        } else {
+            "running"
+        };
+        return outcome("running", category, WAIT);
     }
     if name == "collect_jobs" {
         if let Some(result) = jobs(body) {
@@ -277,6 +370,13 @@ pub fn classify(tool: &str, body: &Value) -> Value {
             "unconfirmed",
             "Verify this result before further action.",
         );
+    }
+    if matches!(name, "job" | "start_long" | "run_short")
+        && code == 0
+        && present(&body["truncated"])
+        && !present(&body["skipped"])
+    {
+        return truncated_output();
     }
     if partial(body) || matches!(status, "partial" | "incomplete") {
         return outcome(
@@ -467,6 +567,56 @@ mod tests {
         ] {
             assert_eq!(classify(tool, &body)["status"], status, "{tool} {body}");
         }
+    }
+
+    #[test]
+    fn v5_job_guidance_keeps_existing_jobs_and_identifies_capacity() {
+        let queued = json!({"running":true,"queued":true,"queue_position":1});
+        let promoted = json!({"running":true,"promoted":true});
+        assert_eq!(classify("job", &queued)["category"], "job_queued");
+        assert_eq!(classify("run_short", &promoted)["category"], "job_promoted");
+        let full = json!({"ok":false,"error":"Job table full"});
+        let result = classify("start_long", &full);
+        assert_eq!(result["status"], "blocked");
+        assert_eq!(result["category"], "job_capacity");
+        assert_eq!(result["retryable"], false);
+        let rows = json!({"ok":true,"truncated":true,
+            "jobs":[{"status":"partial","exit_code":0,"truncated":true}]});
+        let result = classify("collect_jobs", &rows);
+        assert_eq!(result["status"], "partial");
+        assert_eq!(result["category"], "output_truncated");
+    }
+
+    #[test]
+    fn v5_job_log_read_does_not_claim_the_process_passed() {
+        for running in [true, false] {
+            let mut page = json!({"action":"log","running":running,"text":"log",
+                "next_offset":3,"has_more":true});
+            assert_eq!(classify("job", &page)["status"], "completed");
+            for key in ["upstream_truncated", "truncated"] {
+                page[key] = json!(true);
+                assert_eq!(classify("job", &page)["status"], "partial");
+                page[key] = json!(false);
+            }
+        }
+    }
+
+    #[test]
+    fn v5_job_wait_expiry_is_distinct_from_job_failure() {
+        let timeout = json!({"ok":false,"timed_out":true,"matched":false,"event":null});
+        let result = classify("wait_for", &timeout);
+        assert_eq!(result["status"], "unknown");
+        assert_eq!(result["category"], "wait_expired");
+        let mut hit = json!({"ok":true,"matched":true,"event":"file"});
+        assert_eq!(classify("wait_for", &hit)["status"], "completed");
+        hit["event"] = json!("job");
+        assert_eq!(classify("wait_for", &hit)["status"], "unknown");
+        hit["exit_code"] = json!(0);
+        assert_eq!(classify("wait_for", &hit)["status"], "completed");
+        hit["exit_code"] = json!(1);
+        assert_eq!(classify("wait_for", &hit)["status"], "failed");
+        hit["job_timed_out"] = json!(true);
+        assert_eq!(classify("wait_for", &hit)["category"], "job_timeout");
     }
 
     #[test]

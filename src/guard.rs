@@ -11,6 +11,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 const WINDOW: Duration = Duration::from_secs(120);
 const READ_LIMIT: usize = 256;
+const READER_LIMIT: usize = 16;
 
 pub(crate) fn flagged(value: &Value) -> bool {
     match value {
@@ -81,6 +82,11 @@ struct Record {
 
 #[derive(Default)]
 struct Reads {
+    readers: HashMap<Option<Key>, Reader>,
+}
+
+#[derive(Default)]
+struct Reader {
     seen: HashMap<Slice, Record>,
     scope: String,
     last: Option<Instant>,
@@ -89,7 +95,60 @@ struct Reads {
 
 static READS: LazyLock<Mutex<Reads>> = LazyLock::new(Default::default);
 
+// The identity only scopes read hints. Keep no raw agent names or per-agent test leases.
+fn reader_id(a: &Value) -> Option<Key> {
+    a["agent_id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| Sha256::digest(s.as_bytes()).into())
+}
+
 impl Reads {
+    fn before(&self, a: &Value) -> Result<(), String> {
+        let id = reader_id(a);
+        // Legacy connections deduplicate anonymous requests. Once a connection is
+        // shared, untagged callers cannot safely be assumed to be the same reader.
+        if id.is_none() && self.readers.iter().any(|(k, r)| k.is_some() && r.active()) {
+            return Ok(());
+        }
+        self.readers.get(&id).map_or(Ok(()), |r| r.before(a))
+    }
+
+    fn record(&mut self, name: &str, a: &Value, body: &Value) -> Presentation {
+        let snapshot = name == "edit_snapshot";
+        if body["exit_code"] != 0
+            || flagged(&body["stderr"])
+            || flagged(&body["skipped"])
+            || (snapshot && body["ok"] != true)
+        {
+            return Presentation::default();
+        }
+        let id = reader_id(a);
+        self.readers.retain(|_, r| r.active());
+        if self.readers.len() >= READER_LIMIT && !self.readers.contains_key(&id) {
+            if let Some((&oldest, _)) = self.readers.iter().min_by_key(|(_, r)| r.last) {
+                self.readers.remove(&oldest);
+            }
+        }
+        self.readers
+            .entry(id)
+            .or_default()
+            .record(snapshot, a, body)
+    }
+
+    fn invalidate(&mut self) {
+        for reader in self.readers.values_mut() {
+            reader.seen.clear();
+        }
+    }
+}
+
+impl Reader {
+    fn active(&self) -> bool {
+        self.last.is_some_and(|t| t.elapsed() < WINDOW)
+    }
+
     fn repeated(&self, mut key: Slice) -> bool {
         let record = self.seen.get(&key).or_else(|| {
             let end = key.end.take()?;
@@ -119,19 +178,11 @@ impl Reads {
         Ok(())
     }
 
-    fn record(&mut self, name: &str, a: &Value, body: &Value) -> Presentation {
+    fn record(&mut self, snapshot: bool, a: &Value, body: &Value) -> Presentation {
         let mut plan = Presentation::default();
-        let snapshot = name == "edit_snapshot";
-        if body["exit_code"] != 0
-            || flagged(&body["stderr"])
-            || flagged(&body["skipped"])
-            || (snapshot && body["ok"] != true)
-        {
-            return plan;
-        }
         let now = Instant::now();
         let cwd = a["cwd"].as_str().unwrap_or_default();
-        if self.scope != cwd || self.last.is_some_and(|t| t.elapsed() > WINDOW) {
+        if self.scope != cwd {
             self.scope = cwd.to_owned();
             self.seen.clear();
             self.count = 0;
@@ -437,6 +488,9 @@ impl Tests {
 
 fn reserve(name: &str, a: &Value) -> Result<Option<Ticket>, String> {
     if name == "job" {
+        if a["action"] == "log" {
+            return Ok(None);
+        }
         let tests = TESTS.lock().unwrap_or_else(|e| e.into_inner());
         return Ok(a["job_id"]
             .as_str()
@@ -463,8 +517,12 @@ fn reserve(name: &str, a: &Value) -> Result<Option<Ticket>, String> {
         cwd: cwd.to_owned(),
         signature,
     };
-    let default = if name == "start_long" { 120 } else { 10 };
-    let ttl = 15 + a["timeout_s"].as_u64().unwrap_or(default).clamp(10, 3600);
+    let limit = if name == "start_long" {
+        &a["timeout_s"]
+    } else {
+        &a["background_timeout_s"]
+    };
+    let ttl = 15 + limit.as_u64().unwrap_or(600).clamp(10, 3600);
     TESTS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -508,7 +566,7 @@ pub fn before(name: &str, a: &Value) -> Result<(), String> {
 pub fn after(name: &str, a: &Value, body: &Value) {
     match name {
         "batch_edit" if body["verified"] == true => {
-            READS.lock().unwrap_or_else(|e| e.into_inner()).seen.clear();
+            READS.lock().unwrap_or_else(|e| e.into_inner()).invalidate();
         }
         "read_files" | "inspect_files" | "search_files" | "edit_snapshot" => {
             let plan = READS
@@ -560,6 +618,51 @@ mod tests {
         assert!(reads.before(&a).is_ok());
         assert!(reads.record("read_files", &a, &body).cuts.is_empty());
         assert_eq!(preview(&"图".repeat(15000), 12000).chars().count(), 7200);
+    }
+
+    #[test]
+    fn shared_readers_have_separate_slices_and_checkpoints() {
+        let mut reads = Reads::default();
+        let mut a = json!({"cwd":env!("CARGO_MANIFEST_DIR"),"files":[{"path":"Cargo.toml"}]});
+        let body = json!({"exit_code":0,"files":[{"text":"data"}]});
+        reads.record("read_files", &a, &body);
+        a["agent_id"] = json!("   ");
+        assert!(reads.before(&a).is_err());
+        for id in ["first", "second"] {
+            a["agent_id"] = json!(id);
+            assert!(reads.before(&a).is_ok());
+            assert_eq!(reads.record("read_files", &a, &body).checkpoint, None);
+            assert!(reads.before(&a).is_err());
+            assert_eq!(reads.record("search_files", &a, &body).checkpoint, None);
+        }
+        a["agent_id"] = Value::Null;
+        assert!(reads.before(&a).is_ok());
+        a["agent_id"] = json!(" first ");
+        assert!(reads.before(&a).is_err());
+        assert_eq!(reads.record("search_files", &a, &body).checkpoint, Some(3));
+        a["focus_reason"] = json!("independent review");
+        assert!(reads.before(&a).is_ok());
+        a["focus_reason"] = Value::Null;
+        reads.invalidate();
+        assert!(reads.before(&a).is_ok());
+        a["agent_id"] = json!("second");
+        assert!(reads.before(&a).is_ok());
+    }
+
+    #[test]
+    fn reader_history_is_bounded_and_expires() {
+        let mut reads = Reads::default();
+        let body = json!({"exit_code":0});
+        for id in 0..=READER_LIMIT {
+            reads.record("search_files", &json!({"agent_id":id.to_string()}), &body);
+        }
+        assert_eq!(reads.readers.len(), READER_LIMIT);
+        for reader in reads.readers.values_mut() {
+            reader.last = Instant::now().checked_sub(WINDOW);
+        }
+        reads.record("search_files", &json!({}), &body);
+        assert_eq!(reads.readers.len(), 1);
+        assert!(reads.readers.contains_key(&None));
     }
 
     #[test]

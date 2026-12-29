@@ -23,6 +23,55 @@ pub fn extend(tools: &mut Vec<Value>) {
     }
     let more: Vec<Value> = serde_json::from_str(EXTENSIONS).expect("embedded tool definitions");
     tools.extend(more);
+    tools.push(json!({"name":"wait_for","description":"Wait until any job ends, file appears, job log contains literal text, or process exits. One shared deadline (default 10s).",
+        "inputSchema":{"type":"object","additionalProperties":false,"properties":{
+        "cwd":{"type":"string"},"file":{"type":"string","minLength":1,"maxLength":360,"description":"Relative to cwd."},
+        "pid":{"type":"integer","minimum":1,"maximum":4294967295u64},
+        "job_id":{"type":"string","minLength":1,"maxLength":128},
+        "wait_ms":{"type":"integer","minimum":0,"maximum":120000},
+        "log":{"type":"object","required":["job_id","search"],"additionalProperties":false,"properties":{
+        "job_id":{"type":"string","minLength":1,"maxLength":128},"search":{"type":"string","minLength":1,"maxLength":4096},
+        "stream":{"type":"string","enum":["stdout","stderr"]},"offset":{"type":"integer","minimum":0}}}
+        }}}));
+    for t in tools {
+        let name = t["name"].as_str().unwrap_or_default().to_owned();
+        let p = &mut t["inputSchema"]["properties"];
+        if matches!(
+            name.as_str(),
+            "read_files"
+                | "inspect_files"
+                | "search_files"
+                | "parallel_batch"
+                | "execute_pipeline"
+                | "edit_snapshot"
+                | "context_pack"
+        ) {
+            p["agent_id"] = json!({"type":"string","minLength":1,"maxLength":128,"description":"Stable reader ID when agents share a connection."});
+        }
+        match name.as_str() {
+            "inspect_files"=> p["compact"]=json!({"type":"boolean","description":"List paths only. Directories end with /."}),
+            "edit_snapshot"=>p["inspect"]["properties"]["compact"]=json!({"type":"boolean"}),
+            "parallel_batch"=>p["items"]["items"]["properties"]["args"]["properties"]["compact"]=json!({"type":"boolean"}),
+            "collect_jobs" | "job" => {
+                p["wait_ms"]["minimum"]=json!(0);
+                p["wait_ms"]["maximum"]=json!(120000);
+                if name=="job" {
+                    p["action"]["enum"]=json!(["status","cancel","log"]);
+                    p["stream"]=json!({"type":"string","enum":["stdout","stderr"]});
+                    p["offset"]=json!({"type":"integer","minimum":0});
+                    p["length"]=json!({"type":"integer","minimum":1,"maximum":65536});
+                    p["search"]=json!({"type":"string","minLength":1,"maxLength":4096});
+                    t["description"]=json!("Wait or cancel by job_id. action=log pages stdout or stderr by UTF-8 byte offset, with optional literal search.");
+                }
+            }
+            "start_long"=> t["description"]=json!("Queue a command once. Use job_id for status, logs and cancellation. timeout_s applies after admission."),
+            "run_short"=> {
+                p["background_timeout_s"]=json!({"type":"integer","minimum":1,"maximum":3600,"description":"Hard runtime limit including foreground time, default 600s."});
+                t["description"]=json!("Run once. timeout_ms limits foreground wait. If running, use returned job_id. Never resubmit pending work.");
+            }
+            _=>()
+        }
+    }
 }
 
 const EXTENSIONS: &str = r##"[

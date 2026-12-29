@@ -1,5 +1,16 @@
 //! Bounded JSON-RPC transport for native and composite stdio tools.
 mod acceptance;
+mod broker;
+mod capacity;
+mod compact;
+mod installation;
+mod logbook;
+mod quick_git;
+mod wait;
+
+fn compact_mode() -> bool {
+    std::env::args_os().len() == 1 || std::env::args_os().skip(1).any(|arg| arg == "--compact")
+}
 mod auto_graph;
 mod bridge;
 mod checks;
@@ -136,7 +147,19 @@ fn valid(v: &Value, s: &Value, root: &Value) -> bool {
 }
 
 fn call(tool: &str, args: &Value) -> Result<Value, String> {
+    let mut filtered;
+    let args = if tool == "edit_snapshot" {
+        filtered = args.clone();
+        if let Some(fields) = filtered.as_object_mut() {
+            fields.remove("focus_reason");
+            fields.remove("agent_id");
+        }
+        &filtered
+    } else {
+        args
+    };
     match tool {
+        "wait_for" => wait::dispatch(args),
         "plan_tasks" => dispatch::plan(args),
         "edit_snapshot" if args.get("inspect").is_some() => {
             let mut request = args.clone();
@@ -185,13 +208,22 @@ fn request(mut msg: Value) {
             reply(
                 &id,
                 json!({"protocolVersion":v,"capabilities":{"tools":{"listChanged":false}},
-                "serverInfo":{"name":"pwsh_pool","version":env!("CARGO_PKG_VERSION")},"instructions":schema()["instructions"]}),
+                "serverInfo":{"name":"pwsh_pool","version":env!("CARGO_PKG_VERSION")},"instructions":if compact_mode(){json!("Use op to select an operation. Wait by job_id. Keep normal approvals.")}else{schema()["instructions"].clone()}}),
             );
         }
         "ping" => reply(&id, json!({})),
+        "tools/list" if compact_mode() => reply(&id, json!({"tools":compact::schema()})),
         "tools/list" => reply(&id, json!({"tools":schema()["tools"]})),
         "tools/call" => {
-            let tool = params["name"].as_str().unwrap_or_default().to_string();
+            let name = params["name"].as_str().unwrap_or_default();
+            let (tool, mut args) = if compact_mode() {
+                match compact::expand(name, &params["arguments"]) {
+                    Ok(pair) => pair,
+                    Err(e) => return error(&id, -32602, &e),
+                }
+            } else {
+                (name.to_owned(), params["arguments"].clone())
+            };
             let Some(def) = schema()["tools"]
                 .as_array()
                 .unwrap()
@@ -200,9 +232,17 @@ fn request(mut msg: Value) {
             else {
                 return error(&id, -32602, "unknown tool");
             };
-            let args = &params["arguments"];
             let shape = &def["inputSchema"];
-            if !valid(args, shape, shape) {
+            if args.is_object() && shape["properties"].get("agent_id").is_some() {
+                if let Some(agent) = params["_meta"]["agent_id"]
+                    .as_str()
+                    .or_else(|| params["_meta"]["agentId"].as_str())
+                    .filter(|id| !id.trim().is_empty() && id.len() <= 128)
+                {
+                    args["agent_id"] = json!(agent);
+                }
+            }
+            if !valid(&args, shape, shape) {
                 return reply(
                     &id,
                     json!({"content":[{"type":"text","text":"Invalid tool arguments"}],"isError":true}),
@@ -215,7 +255,7 @@ fn request(mut msg: Value) {
             let callback = id.clone();
             if thread::Builder::new()
                 .spawn(move || {
-                    let result = std::panic::catch_unwind(|| runtime::execute(&tool, &params["arguments"]));
+                    let result = std::panic::catch_unwind(|| runtime::execute(&tool, &args));
                     let (body,failed)=match result{
                         Ok((obj,failed))=>(obj.to_string(),failed),
                         Err(_)=>(json!({"ok":false,"error":"Internal error. Check actual effects before retrying.","do_not_retry_edit":true}).to_string(),true)
@@ -256,6 +296,10 @@ fn receive(mut stream: impl BufRead) -> io::Result<()> {
 }
 
 fn main() -> io::Result<()> {
+    installation::load()?;
+    if broker::entry()? {
+        return Ok(());
+    }
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--index")) {
         let cwd = std::env::args_os()
             .nth(2)

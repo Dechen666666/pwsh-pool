@@ -155,7 +155,14 @@ fn validate(tool: &str, args: &Value, dynamic: bool, parallel: bool) -> Res<()> 
         "search_files" => fields(args, &search)?,
         "inspect_files" => {
             let mut all = search.to_vec();
-            all.extend(["files", "paths", "dirs", "max_entries", "focus_reason"]);
+            all.extend([
+                "files",
+                "paths",
+                "dirs",
+                "max_entries",
+                "focus_reason",
+                "compact",
+            ]);
             fields(args, &all)?;
         }
         "graph_lookup" if !dynamic => {
@@ -380,7 +387,7 @@ fn explicit_status_and_empty_responses_block_dependents() {
 }
 
 fn execute(a: &Value, limit: usize, deadline: Instant, invoke: &Invoke<'_>) -> Res<Value> {
-    fields(a, &["cwd", "steps", "max_chars", "on_error"])?;
+    fields(a, &["cwd", "steps", "max_chars", "on_error", "agent_id"])?;
     let skip = match a.get("on_error").map(Value::as_str) {
         None | Some(Some("stop")) => false,
         Some(Some("skip")) => true,
@@ -509,7 +516,7 @@ fn bound(row: &mut Value, limit: usize) {
 }
 
 fn parallel(a: &Value, limit: usize, deadline: Instant, invoke: &Invoke<'_>) -> Res<Value> {
-    fields(a, &["cwd", "items", "max_chars"])?;
+    fields(a, &["cwd", "items", "max_chars", "agent_id"])?;
     let mut jobs = Vec::new();
     let mut offsets = HashMap::new();
     let mut sources = Vec::new();
@@ -636,6 +643,11 @@ pub fn run(name: &str, a: &Value) -> Res<Value> {
             if tool == "graph_lookup" {
                 let mut bound = args.clone();
                 bound["cwd"] = a["cwd"].clone();
+                return crate::runtime::inner(tool, &bound);
+            }
+            if let Some(id) = a.get("agent_id") {
+                let mut bound = args.clone();
+                bound["agent_id"] = id.clone();
                 return crate::runtime::inner(tool, &bound);
             }
             crate::runtime::inner(tool, args)

@@ -650,7 +650,18 @@ fn pack(a: &Value, project: Option<&str>, invoke: &mut Call<'_>) -> Res<Value> {
 
 pub fn run(a: &Value) -> Res<Value> {
     let configured = project().filter(|_| crate::graph::game().is_ok());
-    pack(a, configured.as_deref(), &mut crate::runtime::inner)
+    let mut request = a.clone();
+    let id = request.as_object_mut().and_then(|m| m.remove("agent_id"));
+    pack(&request, configured.as_deref(), &mut |name, args| {
+        if let Some(reader) = &id {
+            if matches!(name, "read_files" | "search_files" | "inspect_files") {
+                let mut bound = args.clone();
+                bound["agent_id"] = reader.clone();
+                return crate::runtime::inner(name, &bound);
+            }
+        }
+        crate::runtime::inner(name, args)
+    })
 }
 
 #[cfg(test)]

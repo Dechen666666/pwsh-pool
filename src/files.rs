@@ -5,7 +5,7 @@ use std::{
     collections::HashMap,
     env,
     fs::{self, Metadata, OpenOptions},
-    io::{Read, Write},
+    io::{self, Read, Write},
     os::windows::{
         fs::{MetadataExt, OpenOptionsExt},
         process::CommandExt,
@@ -61,7 +61,7 @@ fn strings<'a>(v: &'a Value, key: &str, max: usize) -> Res<Vec<&'a str>> {
         .collect()
 }
 
-fn excluded(part: &str, root: bool) -> bool {
+pub(crate) fn excluded(part: &str, root: bool) -> bool {
     let n = part.to_lowercase();
     match n.as_str() {
         ".git" | ".svn" | ".hg" | ".venv" | "node_modules" | "__pycache__" | ".godot"
@@ -79,7 +79,7 @@ fn excluded(part: &str, root: bool) -> bool {
         }
     }
 }
-fn invalid(part: &str) -> bool {
+pub(crate) fn invalid(part: &str) -> bool {
     if part.ends_with([' ', '.']) || part.chars().any(|c| c < ' ' || "<>:\"|?*".contains(c)) {
         return true;
     }
@@ -104,7 +104,7 @@ fn drive(path: &Path, verbatim: bool) -> bool {
         if matches!(p.kind(),Prefix::Disk(_)) || (verbatim && matches!(p.kind(),Prefix::VerbatimDisk(_))))
         && path.is_absolute()
 }
-fn local_root(cwd: &str) -> Res<PathBuf> {
+pub(crate) fn local_root(cwd: &str) -> Res<PathBuf> {
     let p = Path::new(cwd);
     if !drive(p, false) || !p.is_dir() {
         return Err("cwd must be an existing local drive directory".into());
@@ -119,32 +119,49 @@ fn local_root(cwd: &str) -> Res<PathBuf> {
     }
     Ok(root)
 }
-fn checked(root: &Path, name: &str) -> Res<PathBuf> {
+fn checked(root: &Path, name: &str) -> io::Result<PathBuf> {
     if name.starts_with(['\\', '/']) || name.contains([':', '\0']) {
-        return Err("Expected relative file path".into());
+        return Err(io::Error::other("Expected relative file path"));
+    }
+    // A missing ancestor must not mask a forbidden component further down.
+    let parts = name
+        .split(['\\', '/'])
+        .filter(|s| !s.is_empty() && *s != ".");
+    if parts.clone().any(|s| invalid(s) || excluded(s, false)) {
+        return Err(io::Error::other("Excluded path"));
     }
     let mut path = root.to_owned();
-    for part in name
-        .split(['\\', '/'])
-        .filter(|s| !s.is_empty() && *s != ".")
-    {
-        if invalid(part) || excluded(part, false) {
-            return Err("Excluded path".into());
-        }
+    for part in parts {
         path.push(part);
-        if path.symlink_metadata().map_err(err)?.file_attributes() & REPARSE != 0 {
-            return Err("No links or junctions".into());
+        let meta = path.symlink_metadata().map_err(|e| {
+            if e.kind() == io::ErrorKind::NotFound {
+                // Check the existing prefix too, including Windows short aliases.
+                if let Err(denied) = verify_real(root, path.parent().unwrap_or(root)) {
+                    return denied;
+                }
+            }
+            e
+        })?;
+        if meta.file_attributes() & REPARSE != 0 {
+            return Err(io::Error::other("No links or junctions"));
         }
     }
-    let real = path.canonicalize().map_err(err)?;
-    let rel = real.strip_prefix(root).map_err(|_| "Outside project")?;
+    verify_real(root, &path)?;
+    Ok(path)
+}
+
+fn verify_real(root: &Path, path: &Path) -> io::Result<()> {
+    let real = path.canonicalize()?;
+    let rel = real
+        .strip_prefix(root)
+        .map_err(|_| io::Error::other("Outside project"))?;
     if rel
         .components()
         .any(|c| excluded(&c.as_os_str().to_string_lossy(), false))
     {
-        return Err("Excluded path".into());
+        return Err(io::Error::other("Excluded path"));
     }
-    Ok(path)
+    Ok(())
 }
 fn relative(root: &Path, path: &Path) -> Res<String> {
     let r = path.strip_prefix(root).map_err(|_| "Outside project")?;
@@ -185,7 +202,7 @@ fn open_range(root: &Path, name: &str) -> Res<(fs::File, u64)> {
     let parent = if dir.is_empty() {
         root.to_owned()
     } else {
-        checked(root, dir)?
+        checked(root, dir).map_err(err)?
     };
     let file = OpenOptions::new()
         .read(true)
@@ -305,8 +322,22 @@ struct Output {
     left: usize,
     cut: bool,
     skipped: usize,
+    missing: Vec<Value>,
 }
 impl Output {
+    fn present<T>(&mut self, field: &str, name: &str, item: io::Result<T>) -> Res<Option<T>> {
+        match item {
+            Ok(value) => Ok(Some(value)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                self.missing.push(json!({
+                    "field":field,"path":clip(name, 1024),"error":"Not found"
+                }));
+                self.skipped += 1;
+                Ok(None)
+            }
+            Err(e) => Err(err(e)),
+        }
+    }
     fn read(&mut self, root: &Path, items: &[Value]) -> Res<()> {
         let mut names = Vec::new();
         for item in items {
@@ -493,17 +524,27 @@ fn list(
     dirs: &[&str],
     g: &RegexSet,
     max: usize,
+    compact: bool,
     out: &mut Output,
 ) -> Res<()> {
     let mut stats = Vec::new();
     let mut entries = Vec::new();
     for path in paths {
-        let p = checked(root, path)?;
-        stats.push(metadata(root, &p, &p.metadata().map_err(err)?)?);
+        let item = checked(root, path).and_then(|p| p.metadata().map(|m| (p, m)));
+        if let Some((p, m)) = out.present("paths", path, item)? {
+            stats.push(metadata(root, &p, &m)?);
+        }
+    }
+    let mut folders = Vec::new();
+    for name in dirs {
+        let item = checked(root, name).and_then(fs::read_dir);
+        if let Some(folder) = out.present("dirs", name, item)? {
+            folders.push(folder);
+        }
     }
     let mut seen = 0;
-    'outer: for name in dirs {
-        for entry in fs::read_dir(checked(root, name)?).map_err(err)? {
+    'outer: for folder in folders {
+        for entry in folder {
             seen += 1;
             if seen > 25000 {
                 out.cut = true;
@@ -529,7 +570,15 @@ fn list(
                 out.cut = true;
                 break 'outer;
             }
-            entries.push(metadata(root, &path, &m)?);
+            entries.push(if compact {
+                let mut name = relative(root, &path)?;
+                if m.is_dir() {
+                    name.push('/');
+                }
+                Value::String(name)
+            } else {
+                metadata(root, &path, &m)?
+            });
         }
     }
     out.result["stats"] = Value::Array(stats);
@@ -656,8 +705,7 @@ impl Search<'_> {
         Ok((data, numbers))
     }
 
-    fn run(&self, root: &Path, base: &str, out: &mut Output) -> Res<()> {
-        let start = checked(root, base)?;
+    fn run(&self, root: &Path, start: PathBuf, out: &mut Output) -> Res<()> {
         if !start.is_dir() {
             return Err("Expected search directory".into());
         }
@@ -802,6 +850,7 @@ fn run(tool: &str, args: &Value) -> Res<Value> {
         strings(args, "globs", 16)?
     };
     let regex = boolean(args, "regex", false)?;
+    let compact = boolean(args, "compact", false)?;
     let context = number(args, "context", 0, 0, 10)?;
     let max_hits = number(args, "max_hits", 80, 1, 300)?;
     let max_entries = number(args, "max_entries", 100, 1, 300)?;
@@ -835,6 +884,7 @@ fn run(tool: &str, args: &Value) -> Res<Value> {
         left: TEXT_LIMIT,
         cut: false,
         skipped: 0,
+        missing: Vec::new(),
     };
     if !files.is_empty() {
         out.read(&root, files)?
@@ -842,7 +892,7 @@ fn run(tool: &str, args: &Value) -> Res<Value> {
     if !paths.is_empty() || !dirs.is_empty() || !patterns.is_empty() {
         let globs = RegexSet::new(globs.iter().map(|s| glob(s))).map_err(|_| "Invalid glob")?;
         if !paths.is_empty() || !dirs.is_empty() {
-            list(&root, &paths, &dirs, &globs, max_entries, &mut out)?;
+            list(&root, &paths, &dirs, &globs, max_entries, compact, &mut out)?;
         }
         if !patterns.is_empty() {
             let opt = Search {
@@ -857,8 +907,27 @@ fn run(tool: &str, args: &Value) -> Res<Value> {
             let base = args
                 .get("base")
                 .map_or(Ok("."), |v| v.as_str().ok_or("Invalid search directory"))?;
-            opt.run(&root, base, &mut out)?;
+            let start = checked(&root, base);
+            let start = if tool == "inspect_files" {
+                out.present("base", base, start)?
+            } else {
+                Some(start.map_err(err)?)
+            };
+            if let Some(start) = start {
+                opt.run(&root, start, &mut out)?;
+            }
         }
+    }
+    if !out.missing.is_empty() {
+        let mut message = out.result["stderr"].as_str().unwrap_or_default().to_owned();
+        if !message.is_empty() {
+            message.push_str("; ");
+        }
+        message.push_str(&format!("{} missing path(s)", out.missing.len()));
+        out.result["stderr"] = Value::String(message);
+        out.result["exit_code"] = json!(1);
+        out.result["partial"] = json!(true);
+        out.result["errors"] = Value::Array(out.missing);
     }
     out.result["truncated"] = json!(out.cut);
     out.result["skipped"] = json!(out.skipped);
@@ -925,6 +994,59 @@ mod tests {
         assert!(set.is_match("src/中文.TXT"));
         assert!(set.is_match("aa.rs"));
         assert!(!set.is_match("ba.rs"));
+    }
+
+    #[test]
+    fn missing_inputs_preserve_siblings() {
+        let args = json!({
+            "cwd":env!("CARGO_MANIFEST_DIR"),
+            "files":[{"path":"Cargo.toml","end":1},{"path":"absent-file"}],
+            "paths":["missing/child","Cargo.toml"],
+            "dirs":["missing",".","src"],"globs":["Cargo.toml","files.rs"],
+            "patterns":["fn checked("],"base":"src"
+        });
+        let out = dispatch("inspect_files", &args).unwrap();
+        assert_eq!(out["exit_code"], 1);
+        assert_eq!(out["partial"], true);
+        assert_eq!(out["skipped"], 2);
+        assert_eq!(out["truncated"], false);
+        assert!(out["stderr"].as_str().unwrap().contains("1 range"));
+        assert_eq!(out["errors"][0]["field"], "paths");
+        assert_eq!(out["errors"][1]["path"], "missing");
+        assert_eq!(out["files"][0]["text"], "[package]\n");
+        assert_eq!(out["stats"][0]["path"], "Cargo.toml");
+        assert_eq!(out["entries"][1]["path"], "src/files.rs");
+        assert_eq!(out["matches"][0]["path"], "src/files.rs");
+
+        let args = json!({"cwd":env!("CARGO_MANIFEST_DIR"),"base":"missing",
+            "patterns":["package"],"paths":["Cargo.toml"]});
+        let out = dispatch("inspect_files", &args).unwrap();
+        assert_eq!(out["errors"][0]["field"], "base");
+        assert!(out.get("matches").is_none());
+        assert_eq!(out["stats"][0]["kind"], "file");
+    }
+
+    #[test]
+    fn compact_listing_obeys_filters_limits_and_path_checks() {
+        let mut args = json!({"cwd":env!("CARGO_MANIFEST_DIR"),"compact":true,
+            "dirs":[".","src"],"globs":["src","files.rs"],"paths":["Cargo.toml"]});
+        let out = dispatch("inspect_files", &args).unwrap();
+        assert_eq!(out["exit_code"], 0);
+        assert_eq!(out["entries"], json!(["src/", "src/files.rs"]));
+        assert_eq!(out["stats"][0]["kind"], "file");
+        args["max_entries"] = json!(1);
+        let out = dispatch("inspect_files", &args).unwrap();
+        assert_eq!(out["entries"], json!(["src/"]));
+        assert_eq!(out["truncated"], true);
+        for bad in ["../outside", "missing/.ssh", "missing/../src", "C:/"] {
+            args["dirs"] = json!(["missing", bad]);
+            let out = dispatch("inspect_files", &args).unwrap();
+            assert_eq!(out["exit_code"], -1);
+            assert!(out.get("stats").is_none());
+        }
+        args["dirs"] = json!(["."]);
+        args["compact"] = json!("true");
+        assert_eq!(dispatch("inspect_files", &args).unwrap()["exit_code"], -1);
     }
 
     #[test]

@@ -22,6 +22,7 @@ use windows_sys::Win32::System::JobObjects::{
 };
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
+#[cfg(test)]
 const CAP: usize = 16384;
 const PWSH: &str = r"C:\Program Files\PowerShell\7\pwsh.exe";
 const BASH_SINGLE: &str = r#"
@@ -33,8 +34,48 @@ type Reply = Result<Value, String>;
 pub(crate) type Tree = Arc<Mutex<Option<OwnedHandle>>>;
 static CHILDREN: Mutex<Vec<Weak<Mutex<Option<OwnedHandle>>>>> = Mutex::new(Vec::new());
 static STOPPING: AtomicBool = AtomicBool::new(false);
-static JOBS: Mutex<VecDeque<(String, Arc<Task>)>> = Mutex::new(VecDeque::new());
-static ISOLATED: Gate = Gate::new();
+#[path = "jobs.rs"]
+mod jobs;
+use jobs::{job, Task};
+static SPARE: Mutex<Option<Process>> = Mutex::new(None);
+static FILLING: AtomicBool = AtomicBool::new(false);
+fn refill() {
+    if STOPPING.load(Ordering::Acquire)
+        || lock(&SPARE).is_some()
+        || FILLING.swap(true, Ordering::AcqRel)
+    {
+        return;
+    }
+    if thread::Builder::new()
+        .spawn(|| {
+            if let Some(ticket) = preheat_ticket(r"Local\PwshPool.Spare.v1") {
+                if let Ok(mut proc) = Process::spawn("powershell", false) {
+                    proc.ticket = Some(ticket);
+                    let mut spare = lock(&SPARE);
+                    if !STOPPING.load(Ordering::Acquire) {
+                        *spare = Some(proc);
+                    }
+                }
+            }
+            FILLING.store(false, Ordering::Release);
+        })
+        .is_err()
+    {
+        FILLING.store(false, Ordering::Release);
+    }
+}
+fn take_spare() -> Result<Process, String> {
+    let spare = lock(&SPARE).take();
+    if let Some(mut p) = spare {
+        p.ticket.take();
+        refill();
+        if matches!(p.child.try_wait(), Ok(None)) {
+            return Ok(p);
+        }
+    }
+    refill();
+    Process::spawn("powershell", false)
+}
 static PS: OnceLock<Pool> = OnceLock::new();
 static BASH: OnceLock<Pool> = OnceLock::new();
 
@@ -114,6 +155,7 @@ fn excluded(key: &str, bash: bool) -> bool {
 struct Process {
     child: Child,
     tree: Tree,
+    ticket: Option<OwnedHandle>,
 }
 
 impl Process {
@@ -157,13 +199,16 @@ impl Process {
                 .arg(script.trim_start_matches('\u{feff}'));
             cmd
         };
+        cmd.current_dir(root);
+        Self::direct(cmd, pooled, bash)
+    }
+    fn direct(mut cmd: Command, pooled: bool, bash: bool) -> Result<Self, String> {
         for (key, _) in env::vars_os() {
             if excluded(&key.to_string_lossy(), bash) {
                 cmd.env_remove(key);
             }
         }
         let mut child = cmd
-            .current_dir(root)
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -185,7 +230,11 @@ impl Process {
             }
         };
         let tree = Arc::new(Mutex::new(Some(job)));
-        let proc = Self { child, tree };
+        let proc = Self {
+            child,
+            tree,
+            ticket: None,
+        };
         let mut list = lock(&CHILDREN);
         if STOPPING.load(Ordering::Acquire) {
             return Err("Connection closing".into());
@@ -240,21 +289,7 @@ pub(crate) fn timed<T>(tree: &Tree, deadline: Instant, f: impl FnOnce() -> T) ->
     })
 }
 
-#[derive(Default)]
-struct Capture(Vec<u8>);
-
-impl Capture {
-    fn push(&mut self, buf: &[u8]) {
-        let count = (CAP + 1 - self.0.len()).min(buf.len());
-        self.0.extend_from_slice(&buf[..count]);
-    }
-    fn cut(&self) -> bool {
-        self.0.len() > CAP
-    }
-    fn text(&self) -> String {
-        String::from_utf8_lossy(&self.0[..CAP.min(self.0.len())]).into_owned()
-    }
-}
+type Capture = crate::logbook::Log;
 
 fn line(reader: &mut impl BufRead, limit: u64) -> io::Result<Vec<u8>> {
     let mut row = Vec::new();
@@ -345,7 +380,7 @@ impl Worker {
         })
     }
 
-    fn request(&mut self, data: &[u8]) -> io::Result<Value> {
+    fn request(&mut self, data: &[u8], task: Option<&Task>) -> io::Result<Value> {
         if let Some(err) = &mut self.err {
             let key = Uuid::new_v4().simple().to_string();
             let marker = format!("\0{key}:");
@@ -372,13 +407,13 @@ impl Worker {
             if !tail.is_empty() || status.is_none() {
                 return Err(io::ErrorKind::InvalidData.into());
             }
-            Ok(
-                json!({"exit_code":status,"stdout":stdout.text(),"stderr":stderr.text(),
-                      "truncated":stdout.cut() || stderr.cut()}),
-            )
+            if let Some(t) = task {
+                t.record(stdout, stderr);
+            }
+            Ok(json!({"exit_code":status}))
         } else {
             self.proc.send(data)?;
-            let row = line(&mut self.out, 256 * 1024)?;
+            let row = line(&mut self.out, 100 * 1024 * 1024)?;
             serde_json::from_slice(&row).map_err(Into::into)
         }
     }
@@ -503,10 +538,17 @@ impl Pool {
         }
     }
 
-    fn exchange(&self, shell: &str, data: &[u8], limit: Duration, until: Instant) -> Reply {
+    fn exchange(
+        &self,
+        shell: &str,
+        data: &[u8],
+        limit: Duration,
+        until: Instant,
+        task: &Task,
+    ) -> Reply {
         let grace = Duration::from_millis(if shell == "bash" { 12 } else { 25 });
         let lease = self.gate.acquire(until, grace)?;
-        self.use_slot(lease, shell, data, limit, until)
+        self.use_slot(lease, shell, data, limit, until, Some(task))
     }
 
     fn use_slot(
@@ -516,6 +558,7 @@ impl Pool {
         data: &[u8],
         limit: Duration,
         until: Instant,
+        task: Option<&Task>,
     ) -> Reply {
         let mut slot = lock(&self.slots[lease.index]);
         if !matches!(
@@ -533,7 +576,13 @@ impl Pool {
         if Instant::now() >= deadline {
             return Err("Queue deadline exceeded; not retried".into());
         }
-        let response = timed(&tree, deadline, || worker.request(data));
+        if let Some(t) = task {
+            t.bind(&worker.proc, "pool")?;
+        }
+        let response = timed(&tree, deadline, || worker.request(data, task));
+        if let Some(t) = task {
+            t.unbind(!matches!(&response,Some(Ok(v)) if v["route"]=="isolated"));
+        }
         worker.last = Instant::now();
         let mut output = match response {
             Some(Ok(obj)) if obj.is_object() => obj,
@@ -582,161 +631,6 @@ impl Pool {
     }
 }
 
-#[derive(Default)]
-struct Status {
-    out: Capture,
-    err: Capture,
-    exited: bool,
-    done: Option<(Instant, i32)>,
-    flag: &'static str,
-}
-struct Task {
-    started: Instant,
-    pid: u32,
-    shell: &'static str,
-    tree: Tree,
-    status: Mutex<Status>,
-    changed: Condvar,
-}
-
-impl Task {
-    fn spawn(shell: &'static str) -> Result<(Arc<Self>, Process), String> {
-        let proc = Process::spawn(shell, false)?;
-        let task = Self {
-            started: Instant::now(),
-            pid: proc.child.id(),
-            shell,
-            tree: proc.tree.clone(),
-            status: Mutex::new(Status::default()),
-            changed: Condvar::new(),
-        };
-        Ok((Arc::new(task), proc))
-    }
-    fn capture(&self, mut input: impl Read, stderr: bool) -> io::Result<()> {
-        let mut buf = [0u8; 8192];
-        loop {
-            match input.read(&mut buf) {
-                Ok(0) => return Ok(()),
-                Ok(n) => {
-                    let mut s = lock(&self.status);
-                    if stderr {
-                        s.err.push(&buf[..n])
-                    } else {
-                        s.out.push(&buf[..n])
-                    }
-                }
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e),
-            }
-        }
-    }
-
-    fn finish(&self, code: i32, flag: &'static str) {
-        let mut s = lock(&self.status);
-        if s.flag.is_empty() {
-            s.flag = flag;
-        }
-        s.done = Some((Instant::now(), code));
-        self.changed.notify_all();
-    }
-
-    fn drive(&self, mut proc: Process, data: &[u8], deadline: Instant) {
-        let stdout = proc.child.stdout.take();
-        let stderr = proc.child.stderr.take();
-        let (Some(stdout), Some(stderr)) = (stdout, stderr) else {
-            drop(proc);
-            self.finish(-1, "failed");
-            return;
-        };
-        let exit = thread::scope(|scope| {
-            let out = scope.spawn(|| self.capture(stdout, false));
-            let err = scope.spawn(|| self.capture(stderr, true));
-            let result = timed(&self.tree, deadline, || {
-                proc.send(data)?;
-                proc.child.stdin.take();
-                let status = proc.child.wait();
-                lock(&self.status).exited = true;
-                status
-            });
-            // The direct process may leave a detached grandchild holding its
-            // stdout pipe. Close the job first, then join both drain threads.
-            drop(proc);
-            if !matches!(out.join(), Ok(Ok(()))) || !matches!(err.join(), Ok(Ok(()))) {
-                if result.is_some() {
-                    return Some(Err(io::ErrorKind::BrokenPipe.into()));
-                }
-            }
-            result
-        });
-        match exit {
-            None => self.finish(-1, "timeout"),
-            Some(Err(_)) => self.finish(-1, "failed"),
-            Some(Ok(status)) => self.finish(status.code().unwrap_or(-1), ""),
-        }
-    }
-
-    fn snapshot(&self, wait: Duration, cancel: bool) -> Value {
-        let mut s = lock(&self.status);
-        if cancel && !s.exited && s.done.is_none() && s.flag.is_empty() {
-            s.flag = "cancel";
-            close_tree(&self.tree);
-        }
-        if !wait.is_zero() && s.done.is_none() {
-            s = self
-                .changed
-                .wait_timeout_while(s, wait, |v| v.done.is_none())
-                .unwrap_or_else(|e| e.into_inner())
-                .0;
-        }
-        let code = s
-            .done
-            .map(|(_, code)| if s.flag.is_empty() { code } else { -1 });
-        let end = s.done.map_or_else(Instant::now, |(time, _)| time);
-        let stderr = if s.err.0.is_empty() {
-            s.flag.to_owned()
-        } else {
-            s.err.text()
-        };
-        json!({"mode":"isolated","shell":self.shell,"pid":self.pid,"running":s.done.is_none(),
-               "exit_code":code,"stdout":s.out.text(),"stderr":stderr,"truncated":s.out.cut()||s.err.cut(),
-               "timed_out":s.flag=="timeout","cancelled":s.flag=="cancel",
-               "elapsed_ms":ms(end.saturating_duration_since(self.started))})
-    }
-    fn done(&self) -> Option<Instant> {
-        lock(&self.status).done.map(|(at, _)| at)
-    }
-}
-
-fn start(shell: &'static str, data: Vec<u8>, limit: Duration) -> Reply {
-    let mut jobs = lock(&JOBS);
-    if jobs
-        .iter()
-        .filter(|(_, task)| task.done().is_none())
-        .count()
-        >= 2
-    {
-        return Err("Two long jobs already running".into());
-    }
-    if jobs.len() >= 32 {
-        let index = jobs
-            .iter()
-            .position(|(_, task)| task.done().is_some())
-            .ok_or("Job table full")?;
-        jobs.remove(index);
-    }
-    let (task, proc) = Task::spawn(shell)?;
-    let key = Uuid::new_v4().simple().to_string();
-    let mut status = task.snapshot(Duration::ZERO, false);
-    status["job_id"] = json!(key);
-    let worker = task.clone();
-    thread::Builder::new()
-        .name("isolated-job".into())
-        .spawn(move || worker.drive(proc, &data, worker.started + limit))
-        .map_err(|e| e.to_string())?;
-    jobs.push_back((key, task));
-    Ok(status)
-}
-
 fn arg_num(args: &Value, name: &str, default: u64, lo: u64, hi: u64) -> Result<u64, String> {
     match args.get(name) {
         None | Some(Value::Null) => Ok(default),
@@ -745,27 +639,6 @@ fn arg_num(args: &Value, name: &str, default: u64, lo: u64, hi: u64) -> Result<u
             .filter(|n| (lo..=hi).contains(n))
             .ok_or_else(|| format!("{name} outside {lo}..{hi}")),
     }
-}
-
-fn job(args: &Value) -> Reply {
-    let key = args["job_id"].as_str().ok_or("Missing job_id")?;
-    let cancel = match args.get("action").map(Value::as_str) {
-        None | Some(Some("status")) => false,
-        Some(Some("cancel")) => true,
-        _ => return Err("Expected status or cancel".into()),
-    };
-    let wait = arg_num(args, "wait_ms", 0, 0, 20000)?;
-    let task = lock(&JOBS)
-        .iter()
-        .find(|(id, _)| id == key)
-        .map(|(_, task)| task.clone())
-        .ok_or("Unknown/expired job or invalid wait_ms")?;
-    let mut status = task.snapshot(
-        Duration::from_millis(if cancel { 4000 } else { wait }),
-        cancel,
-    );
-    status["job_id"] = json!(key);
-    Ok(status)
 }
 
 fn request(tool: &str, args: &Value, begin: Instant) -> Reply {
@@ -796,49 +669,28 @@ fn request(tool: &str, args: &Value, begin: Instant) -> Reply {
         .map_or(Some("auto"), Value::as_str)
         .ok_or("Invalid shell")?;
     let shell = routing::select(command, requested)?;
-    if tool == "start_long" || (args["timeout_ms"].is_null() && routing::long_task(command)) {
-        let limit = if tool == "start_long" {
-            arg_num(args, "timeout_s", 600, 1, 3600)?
+    let long =
+        tool == "start_long" || (args["timeout_ms"].is_null() && routing::long_task(command));
+    let hard = arg_num(
+        args,
+        if tool == "start_long" {
+            "timeout_s"
         } else {
-            600
-        };
-        return start(
-            shell,
-            routing::payload(cwd, command, shell),
-            Duration::from_secs(limit),
-        );
-    }
-    let limit = Duration::from_millis(arg_num(args, "timeout_ms", 5000, 100, 10000)?);
-    let until = begin + Duration::from_secs(22);
-    let pipeline = if shell == "bash" {
-        routing::pipeline(command)
-    } else {
+            "background_timeout_s"
+        },
+        600,
+        1,
+        3600,
+    )?;
+    let wait = if long {
         None
+    } else {
+        Some(
+            Duration::from_millis(arg_num(args, "timeout_ms", 5000, 100, 10000)?)
+                .saturating_sub(begin.elapsed()),
+        )
     };
-    if shell == "powershell" || pipeline.is_some() {
-        let pool = if shell == "bash" {
-            BASH.get_or_init(Pool::new)
-        } else {
-            PS.get_or_init(Pool::new)
-        };
-        let data = routing::payload(cwd, pipeline.as_deref().unwrap_or(command), shell);
-        let result = pool.exchange(shell, &data, limit, until)?;
-        // "route" is emitted by the fixed PowerShell AST check before execution.
-        if result["route"] != "isolated" {
-            return Ok(result);
-        }
-    }
-    let _lease = ISOLATED.acquire(until, Duration::ZERO)?;
-    if Instant::now() >= until {
-        return Err("Queue deadline exceeded; not retried".into());
-    }
-    let (task, proc) = Task::spawn(shell)?;
-    task.drive(
-        proc,
-        &routing::payload(cwd, command, shell),
-        until.min(task.started + limit),
-    );
-    Ok(task.snapshot(Duration::ZERO, false))
+    jobs::submit(shell, cwd, command, Duration::from_secs(hard), wait)
 }
 
 pub fn dispatch(tool: &str, args: &Value) -> Reply {
@@ -891,6 +743,7 @@ pub fn warm() {
         }
         let ticket = preheat_ticket(r"Local\PwshPool.Preheat.v1");
         if ticket.is_some() {
+            refill();
             let pool = PS.get_or_init(Pool::new);
             if let Some(lease) = pool.gate.preheat() {
                 let data =
@@ -901,6 +754,7 @@ pub fn warm() {
                     &data,
                     Duration::from_secs(5),
                     Instant::now() + Duration::from_secs(15),
+                    None,
                 );
             }
         }
@@ -909,7 +763,7 @@ pub fn warm() {
             for pool in [PS.get(), BASH.get()].into_iter().flatten() {
                 pool.retire(false);
             }
-            lock(&JOBS).retain(|(_, task)| task.done().is_none_or(|end| end.elapsed() <= TTL));
+            jobs::expire();
         }
         drop(ticket);
     });
@@ -923,6 +777,7 @@ pub fn shutdown() {
             close_tree(&tree);
         }
     }
+    lock(&SPARE).take();
     for pool in [PS.get(), BASH.get()].into_iter().flatten() {
         pool.retire(true);
     }
@@ -998,7 +853,7 @@ mod tests {
         let data = b"\0abc:\x00\x00word\n\0abcd:19\nnext";
         let mut r = BufReader::with_capacity(2, &data[..]);
         let (out, code) = frame(&mut r, b"\0abcd:").unwrap();
-        assert_eq!(out.0, b"\0abc:\x00\x00word\n");
+        assert_eq!(out.text().as_bytes(), b"\0abc:\x00\x00word\n");
         assert_eq!(code, b"19");
         assert_eq!(r.fill_buf().unwrap()[0], b'n');
     }
@@ -1009,7 +864,7 @@ mod tests {
         large.extend_from_slice(b"\0abc:0\n\0abc:1\n");
         let mut r = BufReader::new(&large[..]);
         let (out, status) = frame(&mut r, b"\0abc:").unwrap();
-        assert!(out.cut() && out.text().len() == CAP);
+        assert!(out.cut() && out.text().len() <= CAP);
         assert_eq!(status, b"0");
         assert_eq!(frame(&mut r, b"\0abc:").unwrap().1, b"1");
     }

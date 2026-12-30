@@ -13,22 +13,22 @@ const GROUPS: &[(&str, &[&str], &str)] = &[
             "parallel_batch",
             "execute_pipeline",
         ],
-        "Use files for slices, patterns for search, inspect_files for mixed reads, query for context_pack. Independent items or dependent steps take native read tool names and args without cwd.",
+        "Use files for slices, patterns for search, query for context_pack. Eligible Git reads via read_files or inspect_files return version for edit. Nested items and steps use native names and args without cwd.",
     ),
     (
         "run",
-        &["run_short", "start_long"],
-        "Absolute cwd. Short timeout_ms or long timeout_s. Resume job_id via wait on this connection.",
+        &["run_short", "start_long", "run_batch", "cancel_job"],
+        "Absolute cwd. Short timeout_ms or long timeout_s. run_batch runs 1..4 independent commands concurrently in one cwd, returning ordered results. Resume job_id via wait. cancel_job takes only your own job_id.",
     ),
     (
         "wait",
         &["job", "collect_jobs", "wait_for"],
-        "job takes job_id, collect_jobs takes job_ids. wait_for takes job_id, cwd + file, log or pid. Use action=cancel only on your own job.",
+        "job takes job_id, collect_jobs takes job_ids. wait_for takes job_id, cwd + file, log or pid. Claude: pending waits go to background. Do only necessary independent work or await completion. Collect only pending_job_ids after first completion. Skip duplicate waits. Read-only.",
     ),
     (
         "edit",
         &["edit_snapshot", "batch_edit", "edit_and_check"],
-        "Snapshot files at Git root with optional inspect arguments excluding cwd. Apply version and edits on this connection. Add one scoped command for edit_and_check. Never retry writes blindly.",
+        "Use read version and edits on the same connection at Git root. For new files or missing/stale version use edit_snapshot, review conflicts first. Add one scoped command for edit_and_check. Never retry writes blindly.",
     ),
     (
         "graph",
@@ -43,7 +43,7 @@ const GROUPS: &[(&str, &[&str], &str)] = &[
     (
         "task",
         &["task_state"],
-        "Shared task progress. Use revision=0 to define, current revision to update. Short non-sensitive evidence only.",
+        "Multi-step acceptance: same cwd + task_id. action=define revision=0 requirements=[{id,title,verify}]. record using current revision, id, status (implemented/passed/failed/blocked), short non-sensitive evidence, paths. get to refresh, invalidate on changes. stage=finish for closeout. Only address gaps, deliver when verified.",
     ),
     (
         "stats",
@@ -106,9 +106,17 @@ pub fn schema() -> Vec<Value> {
             input["properties"]["op"] = json!({"type":"string","enum":ops});
             required.push(json!("op"));
         }
+        match name {
+            "wait" => input["properties"]["action"]["enum"] = json!(["status", "log"]),
+            "run" => {
+                input["properties"]["commands"]["minItems"] = json!(1);
+                input["properties"]["commands"]["maxItems"] = json!(4);
+            }
+            _ => (),
+        }
         input["required"] = Value::Array(required);
         let mut tool = json!({"name":name,"description":description,"inputSchema":input});
-        if matches!(name, "read" | "graph" | "plan" | "stats") {
+        if matches!(name, "read" | "wait" | "graph" | "plan" | "stats") {
             tool["annotations"] = json!({"readOnlyHint":true,"destructiveHint":false});
         }
         tools.push(tool);
@@ -124,10 +132,18 @@ pub fn expand(name: &str, a: &Value) -> Result<(String, Value), String> {
     let mut args = a.as_object().ok_or("expected object arguments")?.clone();
     let op = match (ops, args.remove("op")) {
         ([only], None) => (*only).to_owned(),
-        ([_], Some(_)) => return Err("unexpected op".into()),
+        ([_], Some(_)) => return Err(format!("{name} takes no op; omit op")),
         (_, Some(Value::String(op))) if ops.contains(&op.as_str()) => op,
-        _ => return Err("missing or invalid op for compact tool".into()),
+        _ => return Err(format!("{name}.op must be one of {}", ops.join(", "))),
     };
+    // Compact wait must stay read-only even when a client skips schema validation.
+    if name == "wait"
+        && args
+            .get("action")
+            .is_some_and(|action| action != "status" && action != "log")
+    {
+        return Err("wait.action accepts status or log. Use run op=cancel_job to cancel.".into());
+    }
     Ok((op, Value::Object(args)))
 }
 
@@ -179,6 +195,43 @@ mod tests {
         let req = json!({"op":"read_files","cwd":"C:/src","files":[{"path":"lib.rs","end":null}]});
         assert!(crate::valid(&req, input, input));
         assert_eq!(expand("read", &req).unwrap().1["files"], req["files"]);
+    }
+
+    #[test]
+    fn wait_cannot_cancel_even_without_client_validation() {
+        let tools = schema();
+        let wait = tools.iter().find(|t| t["name"] == "wait").unwrap();
+        assert_eq!(wait["annotations"]["readOnlyHint"], true);
+        let shape = &wait["inputSchema"];
+        let cancel = json!({"op":"job","job_id":"abc","action":"cancel"});
+        assert!(!crate::valid(&cancel, shape, shape));
+        assert!(expand("wait", &cancel).unwrap_err().contains("cancel_job"));
+        let args = json!({"op":"cancel_job","job_id":"abc"});
+        assert_eq!(
+            expand("run", &args).unwrap(),
+            ("cancel_job".into(), json!({"job_id":"abc"}))
+        );
+        assert!(expand("wait", &args).is_err());
+        assert!(expand("run", &json!({})).unwrap_err().contains("run_batch"));
+    }
+
+    #[test]
+    fn batch_shape_is_bounded_and_uses_shared_cwd() {
+        let tools = schema();
+        let run = tools.iter().find(|t| t["name"] == "run").unwrap();
+        let compact = &run["inputSchema"];
+        let native = crate::schema()["tools"].as_array().unwrap();
+        let batch = &native.iter().find(|t| t["name"] == "run_batch").unwrap()["inputSchema"];
+        for n in [0, 1, 4, 5] {
+            let commands = vec![json!({"command":"pwd","timeout_ms":500}); n];
+            let a = json!({"op":"run_batch","cwd":"C:/repo","commands":commands});
+            let (_, fields) = expand("run", &a).unwrap();
+            let ok = (1..=4).contains(&n);
+            assert_eq!(crate::valid(&a, compact, compact), ok);
+            assert_eq!(crate::valid(&fields, batch, batch), ok);
+        }
+        let a = json!({"cwd":"C:/repo","commands":[{"cwd":"D:/other","command":"pwd"}]});
+        assert!(!crate::valid(&a, batch, batch));
     }
 
     #[test]

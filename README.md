@@ -35,7 +35,7 @@ cargo build --release --locked
 }
 ```
 
-无参数启动默认显示 8 个精简入口，使用 `--classic` 显示下列 19 个原始工具。已有 `codex` 和 `claude` 角色参数保留原始工具名，需要精简时追加 `--compact`。Hook 进程使用精简模式时也要在 `--route claude`、`--route query` 或 `--route source` 后追加 `--compact`，并将客户端匹配器和个人规则同步到实际工具名。安装程序不会修改客户端配置。
+无参数启动默认显示 8 个精简入口，使用 `--classic` 显示下列 21 个原始工具。已有 `codex` 和 `claude` 角色参数保留原始工具名，需要精简时追加 `--compact`。Hook 进程使用精简模式时也要在 `--route claude`、`--route query` 或 `--route source` 后追加 `--compact`，并将客户端匹配器和个人规则同步到实际工具名。安装程序不会修改客户端配置。
 
 ## 工具
 
@@ -45,6 +45,8 @@ cargo build --release --locked
 | `search_files` | 按字面量或行正则查找文本，返回可选上下文 |
 | `inspect_files` | 一次请求组合目录、文件属性、片段和搜索结果 |
 | `run_short` | 按命令特征选择直接执行、进程池或独立进程 |
+| `run_batch` | 并行提交独立短命令，按输入顺序获取结果 |
+| `cancel_job` | 用原连接中的任务 ID 请求取消 |
 | `start_long` | 启动非交互后台任务并返回任务 ID |
 | `job` | 在同一连接中查看、等待、取消任务或检索日志 |
 | `wait_for` | 等待任务结束、文件出现、日志命中或进程退出，任一条件满足即返回 |
@@ -73,6 +75,18 @@ cargo build --release --locked
 }
 ```
 
+## 读后编辑与并行执行
+
+同一连接中，直接调用 `read_files` 或 `inspect_files` 并指定 `files` 时，若根目录是允许编辑的 Git 工作树，且文件均符合编辑策略，结果可附带顶层 `version`。核对片段后可把它传给 `batch_edit` 或 `edit_and_check`。只有 `files` 的目标受版本保护，目录、搜索命中和其他参考项不在其中。每批最多 24 个不同的文件，每个最多 512 KiB，合计最多 4 MiB。版本最长保留 15 分钟，可能因容量回收提前失效。切片外的改动也会使提交失败。创建文件、缺少版本或需要重新核实时使用 `edit_snapshot`。
+
+对同一工作目录下已经授权的独立命令，一次提交最多四项。先校验参数，再由各工作线程按原有资源名额执行，结果的 `results` 按输入顺序排列。单项运行失败不会撤销其他任务。检查每项的状态、退出码和日志，仅对未完成项使用原 `job_id` 等待。不要重交整批。
+
+```json
+{"op":"run_batch","cwd":"E:/Workspaces/demo","commands":[{"command":"git status --short"},{"command":"Get-Location","shell":"powershell","timeout_ms":5000}]}
+```
+
+安装策略的可选 `memory_roots` 仅接受明确指定、末级名为 `memory` 或 `memories` 的绝对路径。使用该目录或其子目录作为 `cwd`，在直接读取请求中用 `files` 指定普通 Markdown 文件。此例外不授予目录枚举、搜索和编辑权限。默认列表为空。单文件直接预览最多 32,768 个字符。截断后检查 `next_start`、`next_file_index` 和提示信息，参数错误按字段路径修正。
+
 ## 任务、等待和日志
 
 1. **提交一次**。短命令用 `run_short`。原有 `timeout_ms` 现在限制前台等待时间，到点返回 `job_id` 和 `promoted:true`，命令继续执行。需要硬超时时请指定 `background_timeout_s`。已知长任务直接用 `start_long` 和 `timeout_s`。两者默认运行上限 600 秒，最多 3600 秒，从获得名额开始计算。具有长任务特征且未传 `timeout_ms` 的命令仍可直接后台执行。
@@ -83,7 +97,7 @@ cargo build --release --locked
 {"job_id":"<id>","log":{"job_id":"<id>","stream":"stdout","search":"ready"},"wait_ms":60000}
 ```
 
-4. **检查证据**。条件满足后检查 `event` 和退出码。等待到期不会结束任务。取消仅针对自己的任务，使用 `job` 和 `action:"cancel"`。退出码为零但预览截断时，`collect_jobs` 会区分 `ok` 和 `verified`，请按需补读。每个输出流预览最多 16 KiB，超长保留首尾。更长的内容写入独占临时文件，关闭自动删除。每流最多保存前 8 MiB，超限仍更新预览尾部。PowerShell 池另有 65536 行和每流 8388608 个 UTF-16 码元的上限。池中命令可在返回结果后检索，需实时看日志时用 `start_long`。
+4. **检查证据**。条件满足后检查 `event` 和退出码。等待到期不会结束任务。取消仅针对自己的任务，精简模式使用 `run` 和 `{"op":"cancel_job","job_id":"<id>"}`。原始 `job` 继续兼容 `action:"cancel"`。退出码为零但预览截断时，`collect_jobs` 会区分 `ok` 和 `verified`，请按需补读。每个输出流预览最多 16 KiB，超长保留首尾。更长的内容写入独占临时文件，关闭自动删除。每流最多保存前 8 MiB，超限仍更新预览尾部。PowerShell 池另有 65536 行和每流 8388608 个 UTF-16 码元的上限。池中命令可在返回结果后检索，需实时看日志时用 `start_long`。
 
 ```json
 {"job_id":"<id>","action":"log","stream":"stderr","offset":0,"length":4096,"search":"error"}
@@ -96,7 +110,7 @@ cargo build --release --locked
 ## 精简调用
 
 - `--compact` 通过 `op` 选择原工具，其他字段与原参数同级。例如向 `run` 传入 `{"op":"run_short","cwd":"E:/Workspaces/demo","command":"git status --short"}`。每个入口只允许本组操作，展开后仍校验完整参数。
-- `read` 包含读搜、上下文和组合查询，`run` 包含两种命令，`wait` 包含任务、日志和条件等待，`edit` 包含快照、编辑和编辑后检查，`graph` 包含图谱和影响分析。`plan`、`task`、`stats` 直接使用原有参数。
+- `read` 包含读搜、上下文和组合查询，`run` 包含单条命令、批量命令和取消操作，只读的 `wait` 包含任务、日志和条件等待，`edit` 包含快照、编辑和编辑后检查，`graph` 包含图谱和影响分析。`plan`、`task`、`stats` 直接使用原有参数。
 - 多个代理共用连接时，用稳定的 `agent_id` 或 MCP 的 `params._meta.agent_id` 区分读取记录。Claude 的 PreToolUse 路由会在事件提供代理 ID 时返回 `updatedInput`，不改变授权决定。客户端需为读取工具匹配该 Hook。无身份的重复读取只提示，明确身份的重复读取仍需提供 `focus_reason`。测试预约跨代理共享。
 - `inspect_files` 传 `compact:true` 时目录仅列路径，目录名以斜线结尾。缺少目录、元数据路径或搜索起点时可保留其他结果。检查 `partial`、`errors` 和退出码。越权路径仍拒绝。
 - Git 只读快捷路径保留系统、全局和仓库配置，包括换行、忽略和 LFS 规则。本次进程关闭 fsmonitor、未跟踪缓存、Hook、外部 diff 和 textconv，使用 `core.quotePath=false`。仓库过滤器可能执行外部程序，请只在已信任的仓库运行。

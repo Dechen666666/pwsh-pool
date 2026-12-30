@@ -1,12 +1,18 @@
 //! Bounded JSON-RPC transport for native and composite stdio tools.
 mod acceptance;
+mod background;
+mod bell;
 mod broker;
 mod capacity;
 mod compact;
+mod finish;
 mod installation;
 mod logbook;
 mod quick_git;
+mod validation;
 mod wait;
+
+pub(crate) use validation::{valid, validation_error};
 
 fn compact_mode() -> bool {
     std::env::args_os().len() == 1 || std::env::args_os().skip(1).any(|arg| arg == "--compact")
@@ -77,6 +83,7 @@ fn schema() -> &'static Value {
         snapshot["inputSchema"]["properties"]["inspect"] = context;
         tools.push(dispatch::schema());
         spec::extend(tools);
+        spec["instructions"] = json!("Use inspect_files for mixed reads, read_files or search_files for single-purpose requests. For authorized edits pass the version from read_files or inspect_files to batch_edit on this connection. Use edit_snapshot for new files or a missing or stale version. verified=true includes disk readback. Use absolute cwd and keep normal approvals.");
         spec
     })
 }
@@ -98,52 +105,10 @@ fn reply(id: &Value, result: Value) {
     send(json!({"jsonrpc":"2.0","id":id,"result":result}))
 }
 
-fn valid(v: &Value, s: &Value, root: &Value) -> bool {
-    if let Some(reference) = s["$ref"].as_str() {
-        return root
-            .pointer(&reference[1..])
-            .is_some_and(|x| valid(v, x, root));
-    }
-    if let Some(list) = s["anyOf"].as_array() {
-        return list.iter().any(|x| valid(v, x, root));
-    }
-    if let Some(list) = s["enum"].as_array() {
-        return list.contains(v);
-    }
-    match s["type"].as_str() {
-        Some("object") => {
-            let Some(obj) = v.as_object() else {
-                return false;
-            };
-            if let Some(req) = s["required"].as_array() {
-                if req.iter().any(|k| !obj.contains_key(k.as_str().unwrap())) {
-                    return false;
-                }
-            }
-            if s.get("properties").is_none() && s["additionalProperties"] != false {
-                return true;
-            }
-            obj.iter()
-                .all(|(k, v)| s["properties"].get(k).is_some_and(|f| valid(v, f, root)))
-        }
-        Some("array") => v.as_array().is_some_and(|a| {
-            a.len() >= s["minItems"].as_u64().unwrap_or(0) as usize
-                && a.len() <= s["maxItems"].as_u64().unwrap_or(u64::MAX) as usize
-                && a.iter().all(|x| valid(x, &s["items"], root))
-        }),
-        Some("integer") => v.as_i64().is_some_and(|n| {
-            n >= s["minimum"].as_i64().unwrap_or(i64::MIN)
-                && n <= s["maximum"].as_i64().unwrap_or(i64::MAX)
-        }),
-        Some("boolean") => v.is_boolean(),
-        Some("string") => v.as_str().is_some_and(|t| {
-            let len = t.chars().count() as u64;
-            len >= s["minLength"].as_u64().unwrap_or(0)
-                && len <= s["maxLength"].as_u64().unwrap_or(u64::MAX)
-        }),
-        Some("null") => v.is_null(),
-        _ => false,
-    }
+fn blocked_write(p: &Path, cmd: &str) -> bool {
+    policy::in_scope(p)
+        && policy::scripted_write(cmd)
+        && p.ancestors().any(|d| d.join(".git").exists())
 }
 
 fn call(tool: &str, args: &Value) -> Result<Value, String> {
@@ -179,12 +144,9 @@ fn call(tool: &str, args: &Value) -> Result<Value, String> {
             if tool != "job" {
                 let p = Path::new(args["cwd"].as_str().unwrap_or(""));
                 let cmd = args["command"].as_str().unwrap_or("");
-                if policy::in_scope(p)
-                    && policy::scripted_write(cmd)
-                    && p.ancestors().any(|d| d.join(".git").exists())
-                {
+                if blocked_write(p, cmd) {
                     return Ok(
-                        json!({"exit_code":-1,"stdout":"","stderr":"Use edit_snapshot then batch_edit for assigned source edits; do not write via shell","truncated":false}),
+                        json!({"exit_code":-1,"stdout":"","stderr":"Use batch_edit with the version from read_files or inspect_files. Use edit_snapshot then batch_edit when no current version is available. Do not write via shell.","truncated":false}),
                     );
                 }
             }
@@ -194,12 +156,50 @@ fn call(tool: &str, args: &Value) -> Result<Value, String> {
     }
 }
 
+// Claude can send only PreToolUse events here. A verdict is not an execution
+// token: the actual tool call always passes normal validation and routing.
+fn preflight_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        compact_mode()
+            && std::env::args_os()
+                .skip(1)
+                .any(|a| a == "--claude-preflight")
+    })
+}
+
+fn compact_tools(preflight: bool) -> Vec<Value> {
+    let mut tools = compact::schema();
+    if preflight {
+        tools.push(json!({
+            "name":"preflight",
+            "description":"Claude PreToolUse handler only. Never call manually.",
+            "annotations":{"readOnlyHint":true,"destructiveHint":false},
+            "inputSchema":{"type":"object","additionalProperties":false,
+                "properties":{
+                    "hook_event_name":{"type":"string","enum":["PreToolUse"]},
+                    "cwd":{"type":"string"},"tool_name":{"type":"string"},
+                    "tool_input":{"anyOf":[{"type":"object"},{"type":"string"}]},
+                    "agent_id":{"type":["string","null"]}
+                },
+                "required":["hook_event_name","cwd","tool_name","tool_input"]
+            }
+        }));
+    }
+    tools
+}
+
 fn request(mut msg: Value) {
     let Some(id) = msg.get("id").cloned() else {
         return;
     };
     let params = msg["params"].take();
-    match msg["method"].as_str().unwrap_or("") {
+    let method = msg["method"].as_str().unwrap_or("");
+    let modern = background::modern(&params);
+    if background::enabled() && background::control(&id, method, &params) {
+        return;
+    }
+    match method {
         "initialize" => {
             let v = match params["protocolVersion"].as_str() {
                 Some(v @ ("2024-11-05" | "2025-03-26" | "2025-06-18" | "2025-11-25")) => v,
@@ -208,14 +208,25 @@ fn request(mut msg: Value) {
             reply(
                 &id,
                 json!({"protocolVersion":v,"capabilities":{"tools":{"listChanged":false}},
-                "serverInfo":{"name":"pwsh_pool","version":env!("CARGO_PKG_VERSION")},"instructions":if compact_mode(){json!("Use op to select an operation. Wait by job_id. Keep normal approvals.")}else{schema()["instructions"].clone()}}),
+                "serverInfo":{"name":"pwsh_pool","version":env!("CARGO_PKG_VERSION")},"instructions":if compact_mode(){json!("Use op for grouped tools. Read only missing context. Run scoped checks first. Use task for multi-step acceptance, stage=finish for closeout. Only do necessary independent work during tests, then collect original job IDs. Deliver when required evidence is complete. Keep normal approvals.")}else{schema()["instructions"].clone()}}),
             );
         }
         "ping" => reply(&id, json!({})),
-        "tools/list" if compact_mode() => reply(&id, json!({"tools":compact::schema()})),
+        "tools/list" if compact_mode() => reply(
+            &id,
+            background::complete(json!({"tools":compact_tools(preflight_enabled())}), modern),
+        ),
         "tools/list" => reply(&id, json!({"tools":schema()["tools"]})),
         "tools/call" => {
             let name = params["name"].as_str().unwrap_or_default();
+            if name == "preflight" && preflight_enabled() {
+                let verdict = std::panic::catch_unwind(|| skills::evaluate(&params["arguments"]))
+                    .unwrap_or_else(|_| skills::evaluate(&Value::Null));
+                return reply(
+                    &id,
+                    json!({"content":[{"type":"text","text":verdict.to_string()}],"isError":false}),
+                );
+            }
             let (tool, mut args) = if compact_mode() {
                 match compact::expand(name, &params["arguments"]) {
                     Ok(pair) => pair,
@@ -245,7 +256,7 @@ fn request(mut msg: Value) {
             if !valid(&args, shape, shape) {
                 return reply(
                     &id,
-                    json!({"content":[{"type":"text","text":"Invalid tool arguments"}],"isError":true}),
+                    json!({"content":[{"type":"text","text":validation_error(&args, shape, shape)}],"isError":true}),
                 );
             }
             if ACTIVE.fetch_add(1, Ordering::AcqRel) >= 32 {
@@ -253,17 +264,22 @@ fn request(mut msg: Value) {
                 return error(&id, -32000, "Too many pending requests");
             }
             let callback = id.clone();
+            let client_tasks = background::supports(&params);
+            let background_wait = name == "wait" && background::enabled();
             if thread::Builder::new()
                 .spawn(move || {
-                    let result = std::panic::catch_unwind(|| runtime::execute(&tool, &args));
-                    let (body,failed)=match result{
-                        Ok((obj,failed))=>(obj.to_string(),failed),
-                        Err(_)=>(json!({"ok":false,"error":"Internal error. Check actual effects before retrying.","do_not_retry_edit":true}).to_string(),true)
-                    };
-                    reply(
-                        &callback,
-                        json!({"content":[{"type":"text","text":body}],"isError":failed}),
-                    );
+                    let result = std::panic::catch_unwind(|| {
+                        if background_wait {
+                            return background::submit(&tool, &args, client_tasks);
+                        }
+                        let (mut body, failed) = runtime::execute(&tool, &args);
+                        if background::enabled() {
+                            background::remind(&mut body);
+                        }
+                        background::content(body, failed)
+                    }).unwrap_or_else(|_| background::content(
+                        json!({"ok":false,"error":"Internal error. Inspect effects before retrying.","do_not_retry_edit":true}),true));
+                    reply(&callback, background::complete(result, modern));
                     ACTIVE.fetch_sub(1, Ordering::Release);
                 })
                 .is_err()
@@ -296,6 +312,13 @@ fn receive(mut stream: impl BufRead) -> io::Result<()> {
 }
 
 fn main() -> io::Result<()> {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--wait-ready")) {
+        if let Some(id) = bell::notify() {
+            eprintln!("后台等待已结束。请用 pwsh_pool.wait op=job job_id={id} 读取结果，先处理失败，仅继续等待未完成项。不要重交原命令。");
+            std::process::exit(2);
+        }
+        return Ok(());
+    }
     installation::load()?;
     if broker::entry()? {
         return Ok(());
@@ -349,6 +372,15 @@ fn main() -> io::Result<()> {
 #[cfg(test)]
 mod transport_tests {
     use super::*;
+
+    #[test]
+    fn preflight_is_opt_in_and_separate_from_execution() {
+        assert_eq!(compact_tools(false).len(), 8);
+        let opted_in = compact_tools(true);
+        assert_eq!(opted_in.len(), 9);
+        assert_eq!(opted_in.last().unwrap()["name"], "preflight");
+        assert!(compact::expand("preflight", &json!({})).is_err());
+    }
 
     #[test]
     fn inspect_cannot_change_snapshot_root() {

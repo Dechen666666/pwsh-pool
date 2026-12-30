@@ -119,6 +119,10 @@ fn history(root: &Path) -> Tx<PathBuf> {
     Ok(dir)
 }
 
+pub(crate) fn read_stamp(file: &File, expected: &Path) -> Tx<Stamp> {
+    verify(file, expected, false)
+}
+
 fn verify(file: &File, expected: &Path, dir: bool) -> Tx<Stamp> {
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     let raw = file.as_raw_handle();

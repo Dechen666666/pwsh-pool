@@ -37,39 +37,79 @@ static STOPPING: AtomicBool = AtomicBool::new(false);
 #[path = "jobs.rs"]
 mod jobs;
 use jobs::{job, Task};
-static SPARE: Mutex<Option<Process>> = Mutex::new(None);
-static FILLING: AtomicBool = AtomicBool::new(false);
+pub(crate) use jobs::{wait_any, wake_waiters};
+// A spare is an untouched, single-use isolated process. Only ticket names
+// cross connection boundaries; the private pipes and Job Object never do.
+const SPARE_LIMIT: usize = 4;
+const SPARE_TTL: Duration = Duration::from_secs(90);
+const SPARE_PREFIX: &str = r"Global\PwshPool.Spare.v2";
+
+struct Spare<T> {
+    ready: Option<(T, Instant)>,
+    filling: bool,
+}
+
+impl<T> Spare<T> {
+    const fn new() -> Self {
+        Self {
+            ready: None,
+            filling: false,
+        }
+    }
+
+    fn reserve(&mut self) -> bool {
+        if self.filling || self.ready.is_some() {
+            return false;
+        }
+        self.filling = true;
+        true
+    }
+
+    fn retire(&mut self, now: Instant, dead: impl FnOnce(&mut T) -> bool) -> Option<(T, Instant)> {
+        let (item, since) = self.ready.as_mut()?;
+        if now.saturating_duration_since(*since) >= SPARE_TTL || dead(item) {
+            self.ready.take()
+        } else {
+            None
+        }
+    }
+}
+
+static SPARE: Mutex<Spare<Process>> = Mutex::new(Spare::new());
+
+fn spare_ticket(prefix: &str) -> Option<OwnedHandle> {
+    (0..SPARE_LIMIT).find_map(|slot| preheat_ticket(&format!("{prefix}.{slot}")))
+}
+
 fn refill() {
-    if STOPPING.load(Ordering::Acquire)
-        || lock(&SPARE).is_some()
-        || FILLING.swap(true, Ordering::AcqRel)
-    {
+    if STOPPING.load(Ordering::Acquire) || !lock(&SPARE).reserve() {
         return;
     }
     if thread::Builder::new()
         .spawn(|| {
-            if let Some(ticket) = preheat_ticket(r"Local\PwshPool.Spare.v1") {
-                if let Ok(mut proc) = Process::spawn("powershell", false) {
-                    proc.ticket = Some(ticket);
-                    let mut spare = lock(&SPARE);
-                    if !STOPPING.load(Ordering::Acquire) {
-                        *spare = Some(proc);
-                    }
-                }
+            let ready = spare_ticket(SPARE_PREFIX).and_then(|ticket| {
+                let mut proc = Process::spawn("powershell", false).ok()?;
+                proc.ticket = Some(ticket);
+                Some((proc, Instant::now()))
+            });
+            let mut spare = lock(&SPARE);
+            spare.filling = false;
+            if !STOPPING.load(Ordering::Acquire) {
+                spare.ready = ready;
             }
-            FILLING.store(false, Ordering::Release);
         })
         .is_err()
     {
-        FILLING.store(false, Ordering::Release);
+        lock(&SPARE).filling = false;
     }
 }
+
 fn take_spare() -> Result<Process, String> {
-    let spare = lock(&SPARE).take();
-    if let Some(mut p) = spare {
+    let spare = lock(&SPARE).ready.take();
+    if let Some((mut p, _)) = spare {
         p.ticket.take();
-        refill();
         if matches!(p.child.try_wait(), Ok(None)) {
+            refill();
             return Ok(p);
         }
     }
@@ -708,8 +748,7 @@ pub fn dispatch(tool: &str, args: &Value) -> Reply {
     Ok(reply)
 }
 
-// One speculative PowerShell per Windows logon session. A named object is
-// only a hint to skip work. No process shares a shell, pipes, or job handles.
+// A named object is only a hint to skip speculative work.
 // On failure, including a name collision, normal demand startup still works.
 fn preheat_ticket(name: &str) -> Option<OwnedHandle> {
     use windows_sys::Win32::Foundation::{GetLastError, SetLastError, ERROR_ALREADY_EXISTS};
@@ -741,9 +780,11 @@ pub fn warm() {
         if STOPPING.load(Ordering::Acquire) {
             return;
         }
+        // Pool startup stays session-wide. The isolated spare has its own
+        // machine-wide budget and can warm on every active connection.
+        refill();
         let ticket = preheat_ticket(r"Local\PwshPool.Preheat.v1");
         if ticket.is_some() {
-            refill();
             let pool = PS.get_or_init(Pool::new);
             if let Some(lease) = pool.gate.preheat() {
                 let data =
@@ -763,6 +804,10 @@ pub fn warm() {
             for pool in [PS.get(), BASH.get()].into_iter().flatten() {
                 pool.retire(false);
             }
+            // Reap outside the lock. An idle connection only refills on demand.
+            let retired =
+                lock(&SPARE).retire(Instant::now(), |p| !matches!(p.child.try_wait(), Ok(None)));
+            drop(retired);
             jobs::expire();
         }
         drop(ticket);
@@ -777,7 +822,7 @@ pub fn shutdown() {
             close_tree(&tree);
         }
     }
-    lock(&SPARE).take();
+    lock(&SPARE).ready.take();
     for pool in [PS.get(), BASH.get()].into_iter().flatten() {
         pool.retire(true);
     }
@@ -837,6 +882,37 @@ mod tests {
             drop(preheat);
             assert_eq!(task.join().unwrap(), 0);
         });
+    }
+
+    #[test]
+    fn spare_budget_caps_connections_and_recycles_slots() {
+        let prefix = format!(r"Global\PwshPool.Test.{}", Uuid::new_v4());
+        let mut tickets: Vec<_> = (0..SPARE_LIMIT)
+            .map(|_| spare_ticket(&prefix).unwrap())
+            .collect();
+        assert!(spare_ticket(&prefix).is_none());
+        drop(tickets.pop());
+        let _replacement = spare_ticket(&prefix).unwrap();
+        assert!(spare_ticket(&prefix).is_none());
+    }
+
+    #[test]
+    fn spare_reservation_survives_concurrent_demand_and_retires_on_idle_or_exit() {
+        let mut slot = Spare::new();
+        assert!(slot.reserve());
+        assert!(slot.ready.take().is_none());
+        assert!(!slot.reserve());
+        let now = Instant::now();
+        slot.ready = Some((1, now));
+        slot.filling = false;
+        assert!(!slot.reserve());
+        assert!(slot.retire(now, |_| false).is_none());
+        assert_eq!(slot.retire(now + SPARE_TTL, |_| false), Some((1, now)));
+        assert!(slot.reserve());
+        slot.ready = Some((2, now));
+        slot.filling = false;
+        assert_eq!(slot.retire(now, |_| true), Some((2, now)));
+        assert!(slot.reserve());
     }
 
     #[test]

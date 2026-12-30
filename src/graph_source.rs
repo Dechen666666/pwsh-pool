@@ -35,7 +35,7 @@ pub fn local(path: &Path) -> bool {
 }
 
 pub fn discover(cwd: &Path) -> Result<PathBuf> {
-    if !local(cwd) || !cwd.is_dir() {
+    if !local(cwd) || !cwd.is_dir() || crate::files::memory_protected(cwd) {
         return Err("Expected an absolute local project directory".into());
     }
     let mut marker = None;
@@ -155,6 +155,12 @@ pub fn scan(root: &Path) -> Result<(String, Entries)> {
     while let Some((dir, prefix, depth)) = stack.pop() {
         if depth > 40 {
             return Err("Graph directory depth exceeded".into());
+        }
+        if crate::files::memory_protected(&dir) {
+            if depth == 0 {
+                return Err("Cannot index a memory directory".into());
+            }
+            continue;
         }
         if depth > 0 && dir.join(".git").exists() {
             continue;

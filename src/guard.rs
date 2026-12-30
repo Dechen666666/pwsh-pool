@@ -88,6 +88,7 @@ struct Reads {
 #[derive(Default)]
 struct Reader {
     seen: HashMap<Slice, Record>,
+    last_search: Option<(Instant, Key)>,
     scope: String,
     last: Option<Instant>,
     count: usize,
@@ -139,6 +140,7 @@ impl Reads {
     fn invalidate(&mut self) {
         for reader in self.readers.values_mut() {
             reader.seen.clear();
+            reader.last_search = None;
         }
     }
 }
@@ -183,13 +185,41 @@ impl Reader {
         let cwd = a["cwd"].as_str().unwrap_or_default();
         if self.scope != cwd {
             self.scope = cwd.to_owned();
+            self.last_search = None;
             self.seen.clear();
             self.count = 0;
         }
         self.last = Some(now);
         self.count += 1;
         let focus = !snapshot && !reason(a);
-        plan.repeated = focus && reader_id(a).is_none() && self.before(a).is_err();
+        if focus && reader_id(a).is_none() && self.before(a).is_err() {
+            plan.hint = Some(
+                "Unchanged ranges already returned. Reuse them and request only missing lines.",
+            );
+        }
+        // Search results can change independently of file metadata. Always run the query,
+        // then compare one digest per reader. Never retain terms or matched source.
+        if !snapshot && flagged(&a["patterns"]) {
+            let previous = self.last_search.take();
+            if focus
+                && !flagged(&body["truncated"])
+                && !flagged(&a["files"])
+                && !flagged(&a["dirs"])
+                && !flagged(&a["paths"])
+                && body["matches"].is_array()
+            {
+                let hits = &body["matches"];
+                let key = Sha256::digest(format!("{a}\n{hits}")).into();
+                if previous.is_some_and(|(at, old)| at.elapsed() < WINDOW && old == key) {
+                    plan.hint = Some(if flagged(hits) {
+                        "Same search and hits. Reuse them or read only the missing lines around a hit."
+                    } else {
+                        "Same empty search. Check scope or change the term before searching again."
+                    });
+                }
+                self.last_search = Some((now, key));
+            }
+        }
         if focus && matches!(self.count, 3 | 6 | 10) {
             plan.checkpoint = Some(self.count);
         }
@@ -218,18 +248,21 @@ impl Reader {
                 file_name.as_str(),
                 "agents.md" | "claude.md" | "agents.override.md" | "skill.md"
             );
-            let shown = if focus && key.end.is_none() && !directive {
+            // A single selection already has the native text cap. Budget broad
+            // multi-file reads separately so a long first file leaves room for siblings.
+            let shown = if focus && files.len() > 1 && key.end.is_none() && !directive {
                 let shown = preview(text, remaining.min(12000));
                 remaining -= shown.chars().count();
                 shown
             } else {
                 text
             };
-            let clipped = shown.len() != text.len();
-            if clipped {
+            if shown.len() != text.len() {
                 plan.cuts.push((index, shown.len()));
+                // A partial preview is not evidence that the full range was read.
+                continue;
             }
-            if shown.is_empty() || flagged(&body["truncated"]) || flagged(&f["truncated"]) {
+            if flagged(&body["truncated"]) || flagged(&f["truncated"]) {
                 continue;
             }
             let Some(stamp) = stamp(&key.path) else {
@@ -238,8 +271,7 @@ impl Reader {
             if self.seen.len() >= READ_LIMIT {
                 self.seen.clear();
             }
-            let last_line =
-                (!clipped).then(|| key.start.saturating_add(text.lines().count() as u64 - 1));
+            let last_line = Some(key.start.saturating_add(text.lines().count() as u64 - 1));
             self.seen.insert(
                 key,
                 Record {
@@ -254,28 +286,52 @@ impl Reader {
 }
 
 fn preview(text: &str, budget: usize) -> &str {
-    let count = text.chars().count();
-    if count <= budget && (count <= 4096 || text.matches('\n').count() <= 280) {
+    let Some((index, _)) = text.char_indices().nth(budget) else {
         return text;
+    };
+    let prefix = &text[..index];
+    prefix.rfind('\n').map_or(prefix, |i| &prefix[..=i])
+}
+
+fn continuation(a: &Value, body: &mut Value) {
+    let Some(requests) = a["files"].as_array() else {
+        return;
+    };
+    let Some(rows) = body.get_mut("files").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let returned = rows.len();
+    for (row, request) in rows.iter_mut().zip(requests) {
+        if row["truncated"] != true {
+            continue;
+        }
+        let Some(text) = row["text"].as_str() else {
+            continue;
+        };
+        let start = request["start"].as_u64().unwrap_or(1);
+        if let Some(last) = text.rfind('\n') {
+            let lines = text.matches('\n').count() as u64;
+            // The native hard cap can land inside a line. Resume at that line.
+            if last + 1 < text.len() {
+                row["text"] = json!(&text[..=last]);
+            }
+            row["next_start"] = json!(start.saturating_add(lines));
+        } else if requests.len() > 1 {
+            row["next_start"] = json!(start);
+        } else {
+            row["read_hint"] = json!("One line exceeds the text cap. Search for a specific term.");
+        }
     }
-    let bytes = text
-        .split_inclusive('\n')
-        .take(160)
-        .map(str::len)
-        .sum::<usize>();
-    let prefix = &text[..bytes];
-    if let Some((index, _)) = prefix.char_indices().nth(budget.min(7200)) {
-        let partial = &prefix[..index];
-        return partial.rfind('\n').map_or(partial, |i| &partial[..=i]);
+    if returned < requests.len() {
+        body["next_file_index"] = json!(returned);
     }
-    prefix
 }
 
 // The runtime records the original native result and then presents the corresponding
 // response on the same thread. Only byte offsets and counters survive between hooks.
 #[derive(Default)]
 struct Presentation {
-    repeated: bool,
+    hint: Option<&'static str>,
     checkpoint: Option<usize>,
     cuts: Vec<(usize, usize)>,
 }
@@ -285,16 +341,17 @@ thread_local! {
     static PENDING: Cell<Option<Ticket>> = const { Cell::new(None) };
 }
 
-pub fn display(name: &str, _a: &Value, body: &mut Value) {
+pub fn display(name: &str, a: &Value, body: &mut Value) {
     if !matches!(name, "read_files" | "inspect_files" | "search_files") {
         return;
     }
     let plan = DISPLAY.with(Cell::take);
-    if plan.repeated {
-        body["read_hint"]=json!("Unchanged ranges were recently returned on this connection. Reuse them when available.");
-    }
-    if let Some(n) = plan.checkpoint {
-        body["read_checkpoint"] = json!(format!("Read {n} on this connection. Proceed if the evidence is sufficient, or focus on the missing context."));
+    if let Some(hint) = plan.hint {
+        body["read_hint"] = json!(hint);
+    } else if let Some(n) = plan.checkpoint {
+        body["read_checkpoint"] = json!(format!(
+            "Read {n}. Act if ready. For a gap, use a line range or search with context=2."
+        ));
     }
     for (i, bytes) in plan.cuts {
         let f = &mut body["files"][i];
@@ -302,7 +359,16 @@ pub fn display(name: &str, _a: &Value, body: &mut Value) {
             f["text"] = json!(prefix);
             f["truncated"] = json!(true);
             body["truncated"] = json!(true);
-            body["focus"] = json!("Preview only. Specify line ranges, search by symbol, or supply focus_reason for the full text.");
+        }
+    }
+    if body["truncated"] == true {
+        continuation(a, body);
+        if body["next_file_index"].is_number()
+            || body["files"]
+                .as_array()
+                .is_some_and(|rows| rows.iter().any(|row| row["truncated"] == true))
+        {
+            body["focus"] = json!("Read only missing files individually. Set start to next_start. next_file_index is zero-based.");
         }
     }
 }
@@ -319,6 +385,16 @@ static CHECK: LazyLock<Regex> = LazyLock::new(|| {
         r#"|(?:& )?["']?[\w.:\\ /-]*godot[\w.-]*["']?\s+--headless\s+[\w.:\\ /-]*gut_cmdln\.gd"#,
         r#")(?:[ \t]+[\w.:=,\\ /@+"'-]+)?\z"#,
     )).unwrap()
+});
+// Only a full run is shareable. -Tests and -ListOnly are scoped work.
+static FULL_FAST: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?i)\A(?:&\s+|(?:pwsh|powershell)(?:\.exe)?\s+",
+        r"(?:-(?:NoProfile|NonInteractive|ExecutionPolicy\s+\w+)\s+)*-File\s+)?",
+        r#"["']?(?:\.[\\/])?tools[\\/]run_tests_fast\.ps1["']?"#,
+        r"(?:[ \t]+-(?:Max(?:\s+|:)\d+|NoFixedFps|NoCaveShards))*\z",
+    ))
+    .unwrap()
 });
 static FAILURE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?im)^\s*(?:ERROR\b|FAIL(?:ED)?\b|Traceback\b|panic:)").unwrap());
@@ -448,11 +524,11 @@ impl Tests {
             .retain(|_, t| self.leases.get(&t.key).is_some_and(|l| l.owner == t.owner));
         if let Some(lease) = self.leases.get(&ticket.key).filter(|_| !force) {
             let note = if lease.done {
-                "A previous matching check exited with code 0. Review its output."
+                "A matching check exited with code 0. Review its output and test only uncovered changes."
             } else {
-                "A matching check is already running. Wait for its owner."
+                "A matching check is running. Do independent work first, then collect the original job or ask its owner for results."
             };
-            return Err(format!("{note} This call did not execute. Supply focus_reason if inputs or scope changed or independent verification is needed."));
+            return Err(format!("{note} This call did not execute. Use focus_reason for changed inputs, independent review or a fresh final run."));
         }
         self.next += 1;
         ticket.owner = self.next;
@@ -490,6 +566,10 @@ impl Tests {
     }
 }
 
+pub(crate) fn is_check(command: &str) -> bool {
+    CHECK.is_match(command) || FULL_FAST.is_match(command)
+}
+
 fn reserve(name: &str, a: &Value) -> Result<Option<Ticket>, String> {
     if name == "job" {
         if a["action"] == "log" {
@@ -503,7 +583,7 @@ fn reserve(name: &str, a: &Value) -> Result<Option<Ticket>, String> {
     }
     let command = a["command"].as_str().unwrap_or_default().trim();
     let cwd = Path::new(a["cwd"].as_str().unwrap_or_default());
-    if !absolute(cwd) || !CHECK.is_match(command) {
+    if !absolute(cwd) || !is_check(command) {
         return Ok(None);
     }
     let signature = fingerprint(cwd);
@@ -544,6 +624,7 @@ pub(crate) fn successful(body: &Value) -> bool {
             "cancelled",
             "timed_out",
             "truncated",
+            "upstream_truncated",
             "skipped",
         ]
         .iter()
@@ -613,16 +694,46 @@ mod tests {
         a["files"][0]["end"] = json!(300);
         assert!(reads.before(&a).is_err());
         a["files"][0]["end"] = Value::Null;
-        body["files"][0]["text"] = json!("图\n".repeat(3000));
-        let plan = reads.record("inspect_files", &a, &body);
-        assert_eq!(plan.cuts, vec![(0, "图\n".len() * 160)]);
-        a["files"][0]["end"] = json!(3000);
-        assert!(reads.before(&a).is_ok());
+        body["files"][0]["text"] = json!("012345678\n".repeat(2560));
+        assert!(reads.record("inspect_files", &a, &body).cuts.is_empty());
+        a["files"][0]["end"] = json!(2560);
+        assert!(reads.before(&a).is_err());
         a["files"][0]["end"] = Value::Null;
         a["focus_reason"] = json!("independent check");
         assert!(reads.before(&a).is_ok());
-        assert!(reads.record("read_files", &a, &body).cuts.is_empty());
-        assert_eq!(preview(&"图".repeat(15000), 12000).chars().count(), 7200);
+    }
+
+    #[test]
+    fn batch_preview_resumes_without_losing_version_or_blocking_incomplete_reads() {
+        let mut reads = Reads::default();
+        let a = json!({"cwd":env!("CARGO_MANIFEST_DIR"),"agent_id":"reader",
+            "files":[{"path":"Cargo.toml","start":7},{"path":"Cargo.lock"}]});
+        let mut body = json!({"exit_code":0,"version":"same","files":[
+            {"text":"图\n".repeat(6200)},{"text":"b\n".repeat(3200)}]});
+        DISPLAY.with(|slot| slot.set(reads.record("read_files", &a, &body)));
+        display("read_files", &a, &mut body);
+        assert_eq!(body["files"][0]["next_start"], 6007);
+        assert_eq!(body["files"][1]["next_start"], 3001);
+        assert_eq!(body["version"], "same");
+        assert!(reads.before(&a).is_ok());
+        let mut focused = a.clone();
+        focused["focus_reason"] = json!("independent check");
+        assert!(reads.record("read_files", &focused, &body).cuts.is_empty());
+    }
+
+    #[test]
+    fn native_limit_retains_complete_lines_and_identifies_omitted_inputs() {
+        let a = json!({"files":[{"path":"x","start":20},{"path":"y"}]});
+        let mut body = json!({"truncated":true,"files":[{"text":"图\npart","truncated":true}]});
+        display("inspect_files", &a, &mut body);
+        assert_eq!(body["files"][0]["text"], "图\n");
+        assert_eq!(body["files"][0]["next_start"], 21);
+        assert_eq!(body["next_file_index"], 1);
+        let a = json!({"files":[{"path":"x"}]});
+        let mut body = json!({"truncated":true,"files":[{"text":"long","truncated":true}]});
+        display("read_files", &a, &mut body);
+        assert!(body["files"][0]["next_start"].is_null());
+        assert!(body["files"][0]["read_hint"].is_string());
     }
 
     #[test]
@@ -656,6 +767,33 @@ mod tests {
     }
 
     #[test]
+    fn search_hint_requires_same_complete_results_and_never_blocks() {
+        let mut reads = Reads::default();
+        let mut a = json!({"cwd":env!("CARGO_MANIFEST_DIR"),"patterns":["term"],"agent_id":"a"});
+        let mut body = json!({"exit_code":0,"matches":[]});
+        let hint =
+            |reads: &mut Reads, a: &Value, body: &Value| reads.record("search_files", a, body).hint;
+        assert_eq!(hint(&mut reads, &a, &body), None);
+        assert!(hint(&mut reads, &a, &body).unwrap().contains("empty"));
+        assert!(reads.before(&a).is_ok());
+        body["matches"] = json!([{"line":2,"text":"term"}]);
+        assert_eq!(hint(&mut reads, &a, &body), None);
+        assert!(hint(&mut reads, &a, &body).unwrap().contains("hits"));
+        body["truncated"] = json!(true);
+        assert_eq!(hint(&mut reads, &a, &body), None);
+        body["truncated"] = json!(false);
+        assert_eq!(hint(&mut reads, &a, &body), None);
+        reads.invalidate();
+        assert_eq!(hint(&mut reads, &a, &body), None);
+        a["patterns"] = json!(["other"]);
+        assert_eq!(hint(&mut reads, &a, &body), None);
+        a["agent_id"] = json!("b");
+        assert_eq!(hint(&mut reads, &a, &body), None);
+        a["focus_reason"] = json!("independent review");
+        assert_eq!(hint(&mut reads, &a, &body), None);
+    }
+
+    #[test]
     fn reader_history_is_bounded_and_expires() {
         let mut reads = Reads::default();
         let body = json!({"exit_code":0});
@@ -673,11 +811,25 @@ mod tests {
 
     #[test]
     fn only_clean_complete_checks_can_reserve_success() {
+        assert!(FULL_FAST.is_match("pwsh -NoProfile -File tools/run_tests_fast.ps1 -Max 6"));
+        assert!(FULL_FAST.is_match(r".\tools\run_tests_fast.ps1"));
+        for args in [
+            "-Tests unit.gd",
+            "-Max 6 -ListOnly",
+            "-tests:a.gd",
+            "-ListOnly",
+        ] {
+            let cmd = format!("pwsh -File tools/run_tests_fast.ps1 {args}");
+            assert!(!CHECK.is_match(&cmd) && !FULL_FAST.is_match(&cmd));
+        }
         assert!(CHECK.is_match("python -m pytest tests/a.py"));
         assert!(CHECK.is_match("cargo test -q"));
         assert!(!CHECK.is_match("npm test && echo done"));
         assert!(!CHECK.is_match("npm run check-other"));
         assert!(successful(&json!({"exit_code":0,"stderr":"OK"})));
+        assert!(!successful(
+            &json!({"exit_code":0,"upstream_truncated":true})
+        ));
         for signal in ["timed_out", "skipped", "truncated", "cancelled", "running"] {
             assert!(!successful(&json!({"exit_code":0,(signal):true})));
         }

@@ -1,4 +1,8 @@
 //! Bounded local UTF-8 reads, directory inspection, and line-oriented searches.
+#[path = "memory.rs"]
+mod memory;
+
+use crate::editor::ReadVersion;
 use regex::RegexSet;
 use serde_json::{json, Value};
 use std::{
@@ -104,6 +108,21 @@ fn drive(path: &Path, verbatim: bool) -> bool {
         if matches!(p.kind(),Prefix::Disk(_)) || (verbatim && matches!(p.kind(),Prefix::VerbatimDisk(_))))
         && path.is_absolute()
 }
+/// Prefer a canonical path when the caller already verified the directory.
+pub(crate) fn memory_protected(path: &Path) -> bool {
+    if crate::installation::get().memory_roots.is_empty() {
+        return false;
+    }
+    if memory::protected(path) {
+        return true;
+    }
+    if matches!(path.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::VerbatimDisk(_)))
+    {
+        return false;
+    }
+    path.canonicalize().is_ok_and(|p| memory::protected(&p))
+}
+
 pub(crate) fn local_root(cwd: &str) -> Res<PathBuf> {
     let p = Path::new(cwd);
     if !drive(p, false) || !p.is_dir() {
@@ -111,6 +130,7 @@ pub(crate) fn local_root(cwd: &str) -> Res<PathBuf> {
     }
     let root = p.canonicalize().map_err(err)?;
     if !drive(&root, true)
+        || memory::protected(&root)
         || root
             .components()
             .any(|c| excluded(&c.as_os_str().to_string_lossy(), true))
@@ -152,6 +172,9 @@ fn checked(root: &Path, name: &str) -> io::Result<PathBuf> {
 
 fn verify_real(root: &Path, path: &Path) -> io::Result<()> {
     let real = path.canonicalize()?;
+    if memory::protected(&real) && !memory::protected(root) {
+        return Err(io::Error::other("Use the configured memory root as cwd"));
+    }
     let rel = real
         .strip_prefix(root)
         .map_err(|_| io::Error::other("Outside project"))?;
@@ -192,12 +215,15 @@ fn read_text(path: &Path, size: u64) -> Res<String> {
 
 // Resolve parent components without opening the final file twice. Validate
 // the actual read handle before consuming any bytes, including short aliases.
-fn open_range(root: &Path, name: &str) -> Res<(fs::File, u64)> {
+fn open_range(root: &Path, name: &str, memory_read: bool) -> Res<(fs::File, u64)> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
     let (dir, leaf) = name.rsplit_once(['/', '\\']).unwrap_or(("", name));
     if name.starts_with(['/', '\\']) || leaf.is_empty() || invalid(leaf) || excluded(leaf, false) {
         return Err("Excluded path".into());
+    }
+    if memory_read {
+        memory::check_name(root, name)?;
     }
     let parent = if dir.is_empty() {
         root.to_owned()
@@ -230,6 +256,11 @@ fn open_range(root: &Path, name: &str) -> Res<(fs::File, u64)> {
         .any(|c| excluded(&c.as_os_str().to_string_lossy(), false))
     {
         return Err("Excluded path".into());
+    }
+    if memory_read {
+        memory::verify(&file, name, relative)?;
+    } else if memory::protected(Path::new(&real)) {
+        return Err("Use the configured memory root as cwd".into());
     }
     Ok((file, meta.len()))
 }
@@ -281,20 +312,26 @@ fn parallel<T: Sync, V: Send>(items: &[T], f: impl Fn(&T) -> V + Sync) -> Vec<V>
 }
 
 fn decode_file(f: impl Read, size: u64) -> Res<String> {
+    decode_range(f, size, false).map(|(text, _)| text)
+}
+
+fn decode_range(f: impl Read, size: u64, capture: bool) -> Res<(String, Vec<u8>)> {
     let mut bytes = Vec::with_capacity(size as usize);
     f.take(size + 1).read_to_end(&mut bytes).map_err(err)?;
     if bytes.len() as u64 != size || bytes.contains(&0) {
         return Err("Binary or oversized file".into());
     }
+    let raw = if capture { bytes.clone() } else { Vec::new() };
     if bytes.starts_with(b"\xef\xbb\xbf") {
         bytes.drain(..3);
     }
     let text = String::from_utf8(bytes).map_err(|_| "Invalid UTF-8")?;
-    Ok(if text.contains('\r') {
+    let normalized = if text.contains('\r') {
         text.replace("\r\n", "\n").replace('\r', "\n")
     } else {
         text
-    })
+    };
+    Ok((normalized, raw))
 }
 fn range(text: &str, start: usize, end: usize) -> &str {
     if start == 1 && end == usize::MAX {
@@ -338,7 +375,13 @@ impl Output {
             Err(e) => Err(err(e)),
         }
     }
-    fn read(&mut self, root: &Path, items: &[Value]) -> Res<()> {
+    fn read(
+        &mut self,
+        root: &Path,
+        items: &[Value],
+        memory_read: bool,
+        version_root: Option<&Path>,
+    ) -> Res<Option<ReadVersion>> {
         let mut names = Vec::new();
         for item in items {
             let name = item["path"]
@@ -349,7 +392,9 @@ impl Output {
                 names.push(name);
             }
         }
-        let opened = parallel(&names, |&name| open_range(root, name));
+        let opened = parallel(&names, |&name| open_range(root, name, memory_read));
+        let mut version = version_root.and_then(|cwd| ReadVersion::new(cwd, &names, &opened));
+        let capture = version.is_some();
         // Prefetch only when the entire input fits below even the output limit.
         // Large files stay on the ordered path with the full byte budget.
         let small =
@@ -359,7 +404,7 @@ impl Output {
             let decoded = parallel(&opened, |row| {
                 row.as_ref()
                     .ok()
-                    .map(|(file, size)| decode_file(file, *size))
+                    .map(|(file, size)| decode_range(file, *size, capture))
             });
             for (&name, data) in names.iter().zip(decoded) {
                 if let Some(text) = data {
@@ -404,9 +449,12 @@ impl Output {
                         return Err("Batch input limit".into());
                     }
                     total += size;
-                    let text = ready
+                    let (text, raw) = ready
                         .remove(name)
-                        .unwrap_or_else(|| decode_file(file, size))?;
+                        .unwrap_or_else(|| decode_range(file, size, capture))?;
+                    if let Some(v) = version.as_mut() {
+                        v.record(name, raw);
+                    }
                     cache.insert(name, (text, size));
                 }
                 let (text, size) = &cache[name];
@@ -427,7 +475,7 @@ impl Output {
             self.result["exit_code"] = json!(1);
             self.result["stderr"] = json!(format!("{errors} range(s) failed"));
         }
-        Ok(())
+        Ok(version)
     }
     fn snippet(&mut self, s: &str) -> String {
         let v = clip(s, self.left.min(800));
@@ -559,6 +607,9 @@ fn list(
                 continue;
             }
             let path = entry.path();
+            if memory::protected(&path) {
+                continue;
+            }
             if !g.is_match(&n) && !g.is_match(&relative(root, &path)?) {
                 continue;
             }
@@ -596,6 +647,42 @@ struct Search<'a> {
     deadline: Instant,
 }
 impl Search<'_> {
+    // Share the validated, newline-normalized buffer and the hit/context mapper
+    // with rg. Leave byte-mode flags, file anchors, newline escapes and parser
+    // diagnostics to rg rather than interpreting them as independent line regexes.
+    fn inline_numbers(&self, data: &[u8]) -> Option<Vec<usize>> {
+        if data.len() > 2 << 20
+            || self.patterns.iter().any(|p| {
+                p.contains(['\n', '\r'])
+                    || p.contains("(?")
+                    || [r"\A", r"\z", r"\n", r"\x", r"\u", r"\U"]
+                        .iter()
+                        .any(|escape| p.contains(*escape))
+            })
+        {
+            return None;
+        }
+        let text = std::str::from_utf8(data).ok()?;
+        let set = regex::RegexSetBuilder::new(&self.patterns)
+            .case_insensitive(!self.sensitive)
+            .size_limit(512 << 10)
+            .build()
+            .ok()?;
+        let mut hits = Vec::new();
+        for (i, line) in text.split_terminator('\n').enumerate() {
+            if line.len() > 64 << 10 || (i % 256 == 0 && Instant::now() >= self.deadline) {
+                return None;
+            }
+            if set.is_match(line) {
+                hits.push(i + 1);
+                if hits.len() > self.max_hits {
+                    break;
+                }
+            }
+        }
+        Some(hits)
+    }
+
     fn numbers(&self, data: Vec<u8>) -> Res<(Vec<u8>, Vec<usize>)> {
         let rg = PathBuf::from(env::var_os("USERPROFILE").ok_or("Missing user profile")?)
             .join("AppData/Local/Microsoft/WinGet/Links/rg.exe");
@@ -760,7 +847,9 @@ impl Search<'_> {
                 }
                 let p = entry.path();
                 if info.is_dir() {
-                    stack.push(p);
+                    if !memory::protected(&p) {
+                        stack.push(p);
+                    }
                     continue;
                 }
                 let path = relative(root, &p)?;
@@ -812,12 +901,17 @@ impl Search<'_> {
             }
         }
         if self.regex {
-            let (data, numbers) = self.numbers(data)?;
+            let (data, numbers) = if let Some(numbers) = self.inline_numbers(&data) {
+                out.result["engine"] = json!("regex");
+                (data, numbers)
+            } else {
+                self.numbers(data)?
+            };
             let mut previous = usize::MAX;
             let mut lines = Vec::new();
             for n in numbers {
                 if n >= line_no {
-                    return Err("Unexpected ripgrep line number".into());
+                    return Err("Unexpected search line number".into());
                 }
                 let index = docs.partition_point(|d| d.3 <= n) - 1;
                 let (path, begin, end, first) = &docs[index];
@@ -839,7 +933,7 @@ impl Search<'_> {
     }
 }
 
-fn run(tool: &str, args: &Value) -> Res<Value> {
+fn run(tool: &str, args: &Value, direct: bool) -> Res<Value> {
     let files = array(args, "files", 32)?;
     let paths = strings(args, "paths", 32)?;
     let dirs = strings(args, "dirs", 16)?;
@@ -878,7 +972,26 @@ fn run(tool: &str, args: &Value) -> Res<Value> {
     {
         return Err("Invalid glob or pattern".into());
     }
-    let root = local_root(args["cwd"].as_str().ok_or("Missing cwd")?)?;
+    let cwd = args["cwd"].as_str().ok_or("Missing cwd")?;
+    let memory_root = memory::resolve(Path::new(cwd), &crate::installation::get().memory_roots)?;
+    let memory_read = memory_root.is_some();
+    let root = if let Some(root) = memory_root {
+        if !direct
+            || !matches!(tool, "read_files" | "inspect_files")
+            || files.is_empty()
+            || !paths.is_empty()
+            || !dirs.is_empty()
+            || !patterns.is_empty()
+            || args.get("base").is_some()
+        {
+            return Err(
+                "Memory supports only direct read_files or inspect_files with files".into(),
+            );
+        }
+        root
+    } else {
+        local_root(cwd)?
+    };
     let mut out = Output {
         result: json!({"mode":"direct","exit_code":0,"stderr":""}),
         left: TEXT_LIMIT,
@@ -886,8 +999,10 @@ fn run(tool: &str, args: &Value) -> Res<Value> {
         skipped: 0,
         missing: Vec::new(),
     };
+    let mut version = None;
     if !files.is_empty() {
-        out.read(&root, files)?
+        let version_root = (direct && !memory_read).then_some(Path::new(cwd));
+        version = out.read(&root, files, memory_read, version_root)?;
     }
     if !paths.is_empty() || !dirs.is_empty() || !patterns.is_empty() {
         let globs = RegexSet::new(globs.iter().map(|s| glob(s))).map_err(|_| "Invalid glob")?;
@@ -931,15 +1046,28 @@ fn run(tool: &str, args: &Value) -> Res<Value> {
     }
     out.result["truncated"] = json!(out.cut);
     out.result["skipped"] = json!(out.skipped);
+    if let Some(v) = version {
+        if !out.cut && out.skipped == 0 && out.result["exit_code"] == 0 {
+            v.attach(&mut out.result);
+        }
+    }
     Ok(out.result)
 }
 
-pub fn dispatch(tool: &str, args: &Value) -> Result<Value, String> {
+pub fn dispatch_versioned(tool: &str, args: &Value) -> Res<Value> {
+    respond(tool, args, true)
+}
+
+pub fn dispatch(tool: &str, args: &Value) -> Res<Value> {
+    respond(tool, args, false)
+}
+
+fn respond(tool: &str, args: &Value, direct: bool) -> Res<Value> {
     if !matches!(tool, "read_files" | "search_files" | "inspect_files") {
         return Err("Unknown file tool".into());
     }
     let start = Instant::now();
-    let mut out=run(tool,args).unwrap_or_else(|e|json!({
+    let mut out=run(tool,args,direct).unwrap_or_else(|e|json!({
         "mode":"direct","exit_code":-1,"stderr":clip(&e,300),"stdout":"","truncated":false,"skipped":0
     }));
     out["elapsed_ms"] = json!((start.elapsed().as_secs_f64() * 1e5).round() / 100.);
@@ -951,12 +1079,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn inline_regex_preserves_line_numbers_and_overflow_hit() {
+        let mut search = Search {
+            patterns: vec![r"^pub\s+fn ", r"fn \w+$", "^$"],
+            globs: RegexSet::empty(),
+            regex: true,
+            sensitive: false,
+            max_hits: 2,
+            context: 1,
+            deadline: Instant::now() + Duration::from_secs(4),
+        };
+        let buffer = "first\nPUB FN 函数\n\nfn ok\nfn extra\n".as_bytes();
+        // Multiple alternatives can match one line, but that line counts once.
+        assert_eq!(search.inline_numbers(buffer), Some(vec![2, 3, 4]));
+        search.sensitive = true;
+        assert_eq!(search.inline_numbers(buffer), Some(vec![3, 4, 5]));
+        assert_eq!(search.inline_numbers(b"\n"), Some(vec![1]));
+        assert_eq!(search.inline_numbers(b""), Some(vec![]));
+
+        for pat in [r"\Astart", r"end\z", "a\nb", r"\n", r"\x0a", "(?-u:.)", "["] {
+            search.patterns = vec![pat];
+            assert_eq!(search.inline_numbers(buffer), None);
+        }
+        search.patterns = vec!["ok"];
+        assert_eq!(search.inline_numbers(&vec![b'a'; (2 << 20) + 1]), None);
+        search.deadline = Instant::now();
+        assert_eq!(search.inline_numbers(buffer), None);
+    }
+
+    #[test]
     fn ordered_parallel_reads() {
         for n in [1, 2, 10, 12, 13, 32] {
             let items = (0..n).collect::<Vec<_>>();
             assert_eq!(parallel(&items, |v| *v), items);
         }
         assert!(decode_file(&b"a"[..], 2).is_err());
+        let b = b"\xef\xbb\xbfA\r\nB";
+        let (text, raw) = decode_range(&b[..], b.len() as u64, true).unwrap();
+        assert_eq!(text, "A\nB");
+        assert_eq!(raw, b);
     }
 
     #[test]

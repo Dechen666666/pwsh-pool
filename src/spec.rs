@@ -21,6 +21,31 @@ pub fn extend(tools: &mut Vec<Value>) {
             _ => (),
         }
     }
+    let short = tools.iter().find(|t| t["name"] == "run_short").unwrap();
+    let fields = &short["inputSchema"]["properties"];
+    let item = json!({
+        "type":"object","additionalProperties":false,"required":["command"],
+        "properties":{
+            "command":{"type":"string","minLength":1,"maxLength":16000},
+            "shell":fields["shell"],
+            "focus_reason":fields["focus_reason"],
+            "timeout_ms":{"anyOf":[{"type":"integer","minimum":100,"maximum":10000},{"type":"null"}]}
+        }
+    });
+    tools.push(json!({
+        "name":"run_batch",
+        "description":"Run 1..4 independent commands concurrently in one absolute cwd. Results follow input order. Check each exit_code or resume its job_id.",
+        "inputSchema":{"type":"object","additionalProperties":false,"required":["cwd","commands"],
+            "properties":{
+                "cwd":{"type":"string","minLength":3},
+                "commands":{"type":"array","minItems":1,"maxItems":4,"items":item}
+            }}
+    }));
+    tools.push(json!({
+        "name":"cancel_job","description":"Cancel your own job on this connection.",
+        "inputSchema":{"type":"object","additionalProperties":false,"required":["job_id"],
+            "properties":{"job_id":{"type":"string","minLength":1,"maxLength":128}}}
+    }));
     let more: Vec<Value> = serde_json::from_str(EXTENSIONS).expect("embedded tool definitions");
     tools.extend(more);
     tools.push(json!({"name":"wait_for","description":"Wait until any job ends, file appears, job log contains literal text, or process exits. One shared deadline (default 10s).",
@@ -37,6 +62,13 @@ pub fn extend(tools: &mut Vec<Value>) {
         }}}));
     for t in tools {
         let name = t["name"].as_str().unwrap_or_default().to_owned();
+        if matches!(name.as_str(), "read_files" | "inspect_files") {
+            if let Some(desc) = t["description"].as_str() {
+                t["description"] = json!(format!(
+                    "{desc} Eligible Git source reads return a version for batch_edit on this connection."
+                ));
+            }
+        }
         let p = &mut t["inputSchema"]["properties"];
         if matches!(
             name.as_str(),
@@ -52,6 +84,9 @@ pub fn extend(tools: &mut Vec<Value>) {
         }
         match name.as_str() {
             "inspect_files"=> p["compact"]=json!({"type":"boolean","description":"List paths only. Directories end with /."}),
+            "batch_edit"=>{
+                t["description"]=json!("Apply 1..48 ordered unique old/new edits with a version from read_files, inspect_files or edit_snapshot on this connection at the same Git root. Use edit_snapshot for new files or a missing or stale version. Empty old creates a missing file. preview=true checks only. verified=true includes disk readback. Review conflicts before retrying.");
+            }
             "edit_snapshot"=>{
                 p["inspect"]["properties"]["compact"]=json!({"type":"boolean"});
                 t["description"]=json!("Snapshot 1..24 assigned UTF-8 source files in a permitted Git root. Use absolute cwd and relative paths, then batch_edit on the same connection.");
@@ -421,7 +456,7 @@ const EXTENSIONS: &str = r##"[
         "version": {
           "type": "string",
           "minLength": 1,
-          "description": "Existing edit_snapshot version on this connection."
+          "description": "Version from read_files, inspect_files or edit_snapshot on this connection."
         },
         "edits": {
           "type": "array",

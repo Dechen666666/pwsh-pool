@@ -73,7 +73,7 @@ pub(super) fn scan(game: &Path, scope: Option<&str>) -> Result<Sources, String> 
     }
     let mut result = Sources::new();
     let mut stack = vec![game.join(scope.unwrap_or_default())];
-    if !directory(&stack[0])? {
+    if !directory(&stack[0])? || crate::files::memory_protected(&stack[0]) {
         return Err("missing source directory".into());
     }
     let mut total = 0;
@@ -92,7 +92,9 @@ pub(super) fn scan(game: &Path, scope: Option<&str>) -> Result<Sources, String> 
                 continue;
             }
             if meta.is_dir() && scope.is_none() {
-                stack.push(entry.path());
+                if !crate::files::memory_protected(&entry.path()) {
+                    stack.push(entry.path());
+                }
             } else if meta.is_file() {
                 let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
                 if ext.as_deref() != Some("gd")

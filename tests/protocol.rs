@@ -63,7 +63,7 @@ impl Client {
         cli.rpc("initialize",json!({"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}));
         cli
     }
-    fn rpc(&mut self, method: &str, params: Value) -> Value {
+    fn raw_rpc(&mut self, method: &str, params: Value) -> Value {
         self.seq += 1;
         let msg = json!({"jsonrpc":"2.0","method":method,"params":params,"id":self.seq});
         writeln!(self.child.stdin.as_mut().unwrap(), "{msg}").unwrap();
@@ -71,6 +71,10 @@ impl Client {
         self.reader.read_line(&mut row).unwrap();
         let v: Value = serde_json::from_str(&row).unwrap();
         assert_eq!(v["id"], self.seq);
+        v
+    }
+    fn rpc(&mut self, method: &str, params: Value) -> Value {
+        let v = self.raw_rpc(method, params);
         assert!(v.get("error").is_none(), "{v}");
         v["result"].clone()
     }
@@ -86,7 +90,7 @@ fn public_wire_contract() {
     let root = &dir.0;
     let mut c = Client::start(root, "codex");
     let tools = c.rpc("tools/list", json!({}));
-    assert_eq!(tools["tools"].as_array().unwrap().len(), 19);
+    assert_eq!(tools["tools"].as_array().unwrap().len(), 21);
     assert!(tools["tools"]
         .as_array()
         .unwrap()
@@ -170,17 +174,176 @@ fn admitted_once_and_searchable_after_promotion() {
 }
 
 #[test]
-fn queue_cancellation_and_compact_wait() {
+fn resident_preflight_and_idle_checks_are_independent() {
+    let dir = Sandbox::new();
+    let root = &dir.0;
+    let mut c = Client::launch(
+        root,
+        Command::new(env!("CARGO_BIN_EXE_pwsh-pool")).args(["--compact", "--claude-preflight"]),
+    );
+    let tools = c.rpc("tools/list", json!({}));
+    assert_eq!(tools["tools"].as_array().unwrap().len(), 9);
+    let batch = json!({"op":"run_batch","cwd":root,"commands":[
+        {"command":"Set-Content unexpected.txt oops"},
+        {"command":"Start-Sleep -Seconds 5"}
+    ]});
+    let event = json!({"tool_name":"mcp__pwsh_pool__run","hook_event_name":"PreToolUse",
+        "cwd":root,"tool_input":batch.to_string()});
+    for args in [event, json!({})] {
+        let response = c.rpc("tools/call", json!({"name":"preflight","arguments":args}));
+        assert_eq!(response["isError"], false);
+        assert_eq!(response["content"].as_array().unwrap().len(), 1);
+        let decision: Value =
+            serde_json::from_str(response["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(decision["hookSpecificOutput"]["permissionDecision"], "deny");
+    }
+    let result = c.tool("run", batch);
+    assert!(result["error"].as_str().unwrap().contains("wait_for"));
+    assert!(!root.join("unexpected.txt").exists());
+    let event = json!({"tool_name":"mcp__pwsh_pool__read","hook_event_name":"PreToolUse",
+        "cwd":root,"agent_id":"worker-a","tool_input":{"op":"search_files","patterns":["abc"],"cwd":root}});
+    let decision = c.tool("preflight", event);
+    assert_eq!(
+        decision["hookSpecificOutput"]["updatedInput"]["agent_id"],
+        "worker-a"
+    );
+}
+
+#[test]
+fn compact_batch_preflights_every_command_and_preserves_order() {
     let dir = Sandbox::new();
     let root = &dir.0;
     let mut c = Client::start(root, "--compact");
-    assert_eq!(
-        c.rpc("tools/list", json!({}))["tools"]
-            .as_array()
-            .unwrap()
-            .len(),
-        8
+    let rejected = c.rpc(
+        "tools/call",
+        json!({"name":"run","arguments":{"op":"run_batch","cwd":root,"commands":[
+            {"command":"Set-Content unexpected.txt oops","shell":"powershell"},
+            {"command":"echo do-not-echo","timeout_ms":"private-input"}
+        ]}}),
     );
+    assert_eq!(rejected["isError"], true, "{rejected}");
+    let diagnostic = rejected["content"][0]["text"].as_str().unwrap();
+    assert!(
+        diagnostic.contains("commands[1].timeout_ms"),
+        "{diagnostic}"
+    );
+    assert!(!diagnostic.contains("private-input"));
+    assert!(!root.join("unexpected.txt").exists());
+
+    // The first command can finish only if a later command runs in parallel.
+    let rendezvous = concat!(
+        "$end = [DateTime]::UtcNow.AddSeconds(6); ",
+        "while (-not (Test-Path ready.txt)) { ",
+        "if ([DateTime]::UtcNow -gt $end) { throw 'serial execution' }; ",
+        "Start-Sleep -Milliseconds 25 }; Write-Output first"
+    );
+    let batch = c.tool(
+        "run",
+        json!({"op":"run_batch","cwd":root,"commands":[
+            {"command":rendezvous,"shell":"powershell","timeout_ms":10000},
+            {"command":"Set-Content ready.txt ok; Write-Output second","shell":"powershell","timeout_ms":10000}
+        ]}),
+    );
+    assert_eq!(batch["ok"], true, "{batch}");
+    let results = batch["results"].as_array().unwrap();
+    assert_eq!(results.len(), 2);
+    for (result, expected) in results.iter().zip(["first", "second"]) {
+        assert_eq!(result["exit_code"], 0, "{result}");
+        assert_eq!(result["stdout"].as_str().unwrap().trim(), expected);
+    }
+    assert!(!root.join("unexpected.txt").exists());
+}
+
+#[test]
+fn read_versions_edit_only_the_observed_revision() {
+    let dir = Sandbox::new();
+    let root = dir.0.join("repo");
+    fs::create_dir(&root).unwrap();
+    let config = dir.0.join("policy.json");
+    fs::write(
+        &config,
+        json!({"roots":[dir.0],"deny_files":["locked.gd"]}).to_string(),
+    )
+    .unwrap();
+    let git = Command::new("git")
+        .current_dir(&root)
+        .args(["init", "-q"])
+        .output()
+        .unwrap();
+    assert!(git.status.success(), "{:?}", git.stderr);
+    let mut c = Client::launch(
+        &root,
+        Command::new(env!("CARGO_BIN_EXE_pwsh-pool"))
+            .arg("--compact")
+            .env("PWSH_POOL_POLICY_FILE", config),
+    );
+    for (op, path) in [("read_files", "one.gd"), ("inspect_files", "two.gd")] {
+        let file = root.join(path);
+        fs::write(&file, "first\nsecond\n").unwrap();
+        let read = json!({"op":op,"cwd":root,"files":[{"path":path,"start":1,"end":1}]});
+        let edit = |version: &Value| {
+            json!({"op":"batch_edit","cwd":root,"version":version,
+                "edits":[{"path":path,"old":"first","new":"changed"}]})
+        };
+        let before = c.tool("read", read.clone());
+        assert!(before["version"].is_string(), "{before}");
+        assert_eq!(before["files"][0]["text"].as_str().unwrap().trim(), "first");
+        // A change outside the returned slice still invalidates the whole file.
+        fs::write(&file, "first\nSECOND\n").unwrap();
+        let stale = c.tool("edit", edit(&before["version"]));
+        assert_eq!(stale["ok"], false, "{stale}");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "first\nSECOND\n");
+        let mut refresh = read;
+        refresh["focus_reason"] = json!("Retry after external change");
+        let fresh = c.tool("read", refresh);
+        assert!(fresh["version"].is_string(), "{fresh}");
+        let done = c.tool("edit", edit(&fresh["version"]));
+        assert_eq!(done["verified"], true, "{done}");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "changed\nSECOND\n");
+    }
+    fs::write(root.join("locked.gd"), "read only").unwrap();
+    let locked = c.tool(
+        "read",
+        json!({"op":"read_files","cwd":root,"files":[{"path":"locked.gd"}]}),
+    );
+    assert_eq!(locked["files"][0]["text"], "read only");
+    assert!(locked.get("version").is_none(), "{locked}");
+}
+
+#[test]
+fn single_report_read_preserves_the_tail() {
+    let dir = Sandbox::new();
+    let root = &dir.0;
+    let report = format!("{}finished", "short row\n".repeat(2500));
+    fs::write(root.join("report.txt"), &report).unwrap();
+    let mut c = Client::start(root, "--compact");
+    let read = c.tool(
+        "read",
+        json!({"op":"read_files","cwd":root,"files":[{"path":"report.txt"}]}),
+    );
+    assert_eq!(read["files"][0]["text"], report);
+    assert_eq!(read["truncated"], false);
+}
+
+#[test]
+fn queue_cancellation_and_compact_wait() {
+    let dir = Sandbox::new();
+    let root = &dir.0;
+    let config = root.join("policy.json");
+    fs::write(&config, json!({"roots":[root],"local":2}).to_string()).unwrap();
+    let mut c = Client::launch(
+        root,
+        Command::new(env!("CARGO_BIN_EXE_pwsh-pool"))
+            .arg("--compact")
+            .env("PWSH_POOL_POLICY_FILE", config),
+    );
+    let list = c.rpc("tools/list", json!({}));
+    let tools = list["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 8);
+    let wait = tools.iter().find(|t| t["name"] == "wait").unwrap();
+    assert_eq!(wait["annotations"]["readOnlyHint"], true);
+    let run = tools.iter().find(|t| t["name"] == "run").unwrap();
+    assert_ne!(run["annotations"]["readOnlyHint"], true);
     let mut ids = Vec::new();
     for n in 0..3 {
         let run = c.tool(
@@ -193,8 +356,20 @@ fn queue_cancellation_and_compact_wait() {
         }
         ids.push(run["job_id"].as_str().unwrap().to_owned());
     }
+    let refused = c.raw_rpc(
+        "tools/call",
+        json!({"name":"wait","arguments":{"op":"job","action":"cancel","job_id":ids[2]}}),
+    );
+    assert_eq!(refused["error"]["code"], -32602, "{refused}");
+    assert!(refused["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("cancel_job"));
+    let live = c.tool("wait", json!({"op":"job","job_id":ids[2],"wait_ms":0}));
+    assert_eq!(live["cancelled"], false, "{live}");
+    assert_eq!(live["running"], true, "{live}");
     for id in ids.iter().rev() {
-        let cancel = c.tool("wait", json!({"op":"job","action":"cancel","job_id":id}));
+        let cancel = c.tool("run", json!({"op":"cancel_job","job_id":id}));
         assert_eq!(cancel["cancelled"], true, "{cancel}");
     }
     let ready = c.tool(

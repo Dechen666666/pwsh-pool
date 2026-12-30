@@ -66,7 +66,9 @@ impl FileWatch {
             }
             let real = path.canonicalize().map_err(|e| e.to_string())?;
             let rel = real.strip_prefix(&self.root).map_err(|_| "Outside cwd")?;
-            if rel.iter().any(|p| excluded(&p.to_string_lossy(), false)) {
+            if crate::files::memory_protected(&real)
+                || rel.iter().any(|p| excluded(&p.to_string_lossy(), false))
+            {
                 return Err("Excluded path".into());
             }
             if parts.peek().is_none() {
@@ -236,8 +238,20 @@ fn wait(args: &Value, mut call: impl FnMut(&Value) -> Res<Value>) -> Res<Value> 
         return Err("Provide job_id, file, log or pid".into());
     }
 
-    let mut slice = Duration::ZERO;
+    // A job's condition variable wakes on completion, including jobs already
+    // finished. Mixed watches still check all other conditions before blocking.
+    let mut slice = if job.is_some() && file.is_none() && log.is_none() && process.is_none() {
+        deadline.saturating_duration_since(Instant::now())
+    } else {
+        Duration::ZERO
+    };
     let mut result = loop {
+        if let Some(cancelled) = crate::background::interrupt() {
+            if cancelled {
+                return Err("Wait cancelled".into());
+            }
+            slice = slice.min(Duration::from_millis(125));
+        }
         if let Some(id) = job {
             let status = call(&json!({"job_id":id,"wait_ms":slice.as_millis()}))?;
             match status["running"].as_bool() {
@@ -277,7 +291,10 @@ fn wait(args: &Value, mut call: impl FnMut(&Value) -> Res<Value>) -> Res<Value> 
         }
         // Block once per cycle. With a single waitable object no polling is needed
 
-        let poll = Duration::from_millis(125);
+        let mut poll = Duration::from_millis(125);
+        if let Some((_, _, since)) = file.as_ref().and_then(|f| f.last) {
+            poll = poll.min(stable.saturating_sub(since.elapsed()));
+        }
         if job.is_some() {
             slice = if file.is_some() || log.is_some() || process.is_some() {
                 left.min(poll)
@@ -289,6 +306,11 @@ fn wait(args: &Value, mut call: impl FnMut(&Value) -> Res<Value>) -> Res<Value> 
                 left.min(poll)
             } else {
                 left
+            };
+            let delay = if crate::background::interrupt().is_some() {
+                delay.min(Duration::from_millis(125))
+            } else {
+                delay
             };
             if process.exited(delay)? {
                 break json!({"event":"process","pid":process.pid});
@@ -303,6 +325,64 @@ fn wait(args: &Value, mut call: impl FnMut(&Value) -> Res<Value>) -> Res<Value> 
     result["timed_out"] = json!(!matched);
     result["elapsed_ms"] = json!(start.elapsed().as_millis());
     Ok(result)
+}
+
+// Only user-facing calls count. Internal checks (e.g. a mixed file + job watch)
+// can sample many times per request. Keep no job IDs, paths or output.
+#[derive(Default)]
+struct Polls {
+    last: Option<Instant>,
+    reminded: bool,
+}
+
+impl Polls {
+    fn hint(&mut self, now: Instant, short: bool) -> Option<&'static str> {
+        let previous = self.last.replace(now);
+        if previous.is_none_or(|t| now.saturating_duration_since(t) > Duration::from_secs(5)) {
+            self.reminded = false;
+            return Some(
+                "只做必要且不依赖结果的工作，否则等原目标。多任务用 collect_jobs，勿重交。",
+            );
+        }
+        if short && !self.reminded {
+            self.reminded = true;
+            return Some("停止短轮询。确需等待时增大 wait_ms，完成即返回。");
+        }
+        None
+    }
+}
+
+pub(crate) fn advise(name: &str, args: &Value, body: &mut Value) {
+    static POLLS: std::sync::Mutex<Polls> = std::sync::Mutex::new(Polls {
+        last: None,
+        reminded: false,
+    });
+    if body["ok"] == false || body["cancelled"] == true {
+        return;
+    }
+    let pending = match name {
+        "start_long" | "run_short" => body["running"] == true,
+        "run_batch" | "collect_jobs" => body["counts"]["running"].as_u64().unwrap_or(0) > 0,
+        "job" => body["running"] == true && args["action"] != "log" && args["action"] != "cancel",
+        "wait_for" => body["matched"] == false && body["timed_out"] == true,
+        _ => return,
+    };
+    if !pending {
+        return;
+    }
+    if matches!(name, "run_short" | "start_long" | "run_batch") {
+        body["wait_hint"] = json!(
+            "先做独立工作（仅限必要项），否则用原 job_id 等待。多项用 collect_jobs，勿重交。"
+        );
+        return;
+    }
+    let default_ms = if name == "job" { 0 } else { 10_000 };
+    let short = args["wait_ms"].as_u64().unwrap_or(default_ms) <= 1_000;
+    if let Ok(mut polls) = POLLS.lock() {
+        if let Some(hint) = polls.hint(Instant::now(), short) {
+            body["wait_hint"] = json!(hint);
+        }
+    }
 }
 
 pub fn dispatch(args: &Value) -> Res<Value> {
@@ -357,6 +437,37 @@ mod tests {
         let dir = dispatch(&json!({"cwd":cwd,"file":"src","wait_ms":0})).unwrap();
         assert_eq!(dir["timed_out"], true);
         assert_eq!(dir["matched"], false);
+    }
+
+    #[test]
+    fn external_wait_hints_are_bounded_and_leave_completed_jobs_alone() {
+        let mut polls = Polls::default();
+        let t = Instant::now();
+        assert!(polls.hint(t, true).unwrap().contains("collect_jobs"));
+        assert!(polls.hint(t, true).unwrap().contains("wait_ms"));
+        assert!(polls.hint(t, true).is_none());
+        assert!(polls.hint(t + Duration::from_secs(6), false).is_some());
+
+        let mut pending = json!({"running":true,"job_id":"example","exit_code":null});
+        advise("start_long", &json!({}), &mut pending);
+        assert!(pending["wait_hint"].is_string());
+        assert_eq!(pending["job_id"], "example");
+        assert!(pending["exit_code"].is_null());
+        let mut done = json!({"running":false,"exit_code":3});
+        advise("job", &json!({}), &mut done);
+        assert_eq!(done, json!({"running":false,"exit_code":3}));
+    }
+
+    #[test]
+    fn single_job_starts_with_a_blocking_wait() {
+        let result = wait(&json!({"job_id":"j","wait_ms":30_000}), |req| {
+            assert!(req["wait_ms"]
+                .as_u64()
+                .is_some_and(|ms| ms > 0 && ms <= 30_000));
+            Ok(json!({"running":false,"exit_code":0}))
+        })
+        .unwrap();
+        assert_eq!(result["matched"], true);
     }
 
     #[test]

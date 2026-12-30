@@ -179,7 +179,8 @@ fn broad_check(command: &str) -> bool {
             r"(?:python\s+-m\s+)?pytest(?:\s+-q)?|cargo\s+test(?:\s+--workspace)?|",
             r"go\s+test\s+\./\.\.\.|(?:npx\s+)?(?:vitest\s+run|playwright\s+test)|node\s+--test|",
             r"(?:(?:powershell|pwsh)(?:\.exe)?\s+(?:-(?:NoProfile|NonInteractive|ExecutionPolicy\s+\w+)\s+)*-File\s+)?",
-            r"(?:\.[\\/])?tools[\\/](?:check_project|run_tests)\.ps1)$"
+            r#"['"]?(?:\.[\\/])?tools[\\/](?:check_project\.ps1['"]?|run_tests\.ps1['"]?(?:\s+-All)?|"#,
+            r#"run_tests_fast\.ps1['"]?(?:\s+-(?:Max(?:\s+|:)\d+|NoFixedFps|NoCaveShards))*))$"#
         ))
     });
     CHECK.is_match(command.trim())
@@ -201,15 +202,15 @@ pub fn hook(event: &Value) -> Option<Value> {
         "PreToolUse" => {
             let args = &event["tool_input"];
             let tool = event["tool_name"].as_str().unwrap_or_default();
-            if matches!(
-                tool,
-                "mcp__pwsh_pool__run_short" | "mcp__pwsh_pool__start_long" | "mcp__pwsh_pool__run"
-            ) {
+            let commands = crate::routing::run_items(tool, args);
+            if !commands.is_empty() {
                 let agent = event["agent_id"].as_str().unwrap_or_default().trim();
-                let reason = args["focus_reason"].as_str().unwrap_or_default().trim();
                 if agent.is_empty()
-                    || reason.chars().count() >= 3
-                    || !broad_check(args["command"].as_str()?)
+                    || !commands.iter().any(|item| {
+                        let reason = item["focus_reason"].as_str().unwrap_or_default().trim();
+                        reason.chars().count() < 3
+                            && item["command"].as_str().is_some_and(broad_check)
+                    })
                 {
                     return None;
                 }
@@ -242,9 +243,120 @@ pub fn hook(event: &Value) -> Option<Value> {
     Some(json!({"hookSpecificOutput": {"hookEventName":kind, "additionalContext":context}}))
 }
 
+/// Advice only. No execution, grants, or per-client state. The actual tool
+/// request still goes through normal schema and policy checks.
+pub(crate) fn evaluate(event: &Value) -> Value {
+    pre_tool_use(event).unwrap_or_else(|| {
+        json!({"hookSpecificOutput":{
+            "hookEventName":"PreToolUse",
+            "permissionDecision":"deny",
+            "permissionDecisionReason":"PWSH_POOL_ROUTE: 无法核对 PreToolUse 输入，请检查 Hook 事件字段映射。"
+        }})
+    })
+}
+
+fn pre_tool_use(event: &Value) -> Option<Value> {
+    let cwd = event["cwd"].as_str()?;
+    let name = event["tool_name"].as_str()?;
+    let tool = name.strip_prefix("mcp__pwsh_pool__")?;
+    if event["hook_event_name"] != "PreToolUse"
+        || !std::path::Path::new(cwd).is_absolute()
+        || cwd.contains('\0')
+        || !matches!(
+            tool,
+            "read" | "run" | "wait" | "edit" | "graph" | "plan" | "task" | "stats"
+        )
+    {
+        return None;
+    }
+    // Reconstruct only supported fields. Never echo a supplied verdict.
+    let mut input = json!({"hook_event_name":"PreToolUse","cwd":cwd,"tool_name":name});
+    match &event["agent_id"] {
+        Value::Null => {}
+        Value::String(id) if id.is_empty() || id == "${agent_id}" => {}
+        Value::String(id)
+            if id.len() <= 128
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)) =>
+        {
+            input["agent_id"] = json!(id);
+        }
+        _ => return None,
+    }
+    input["tool_input"] = match &event["tool_input"] {
+        Value::Object(_) => event["tool_input"].clone(),
+        Value::String(raw) => serde_json::from_str(raw).ok()?,
+        _ => return None,
+    };
+    crate::compact::expand(tool, &input["tool_input"]).ok()?;
+    let route = crate::routing::route_event("claude", &input).ok()?;
+    if route["hookSpecificOutput"]["permissionDecision"] == "deny" {
+        return Some(route);
+    }
+    // Never drop a scope denial or replace updatedInput with prompt hints.
+    match hook(&input) {
+        Some(assist) if assist["hookSpecificOutput"]["permissionDecision"] == "deny" => {
+            Some(assist)
+        }
+        Some(assist) if route.get("hookSpecificOutput").is_none() => Some(assist),
+        _ => Some(route),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn denied(event: &Value) -> bool {
+        evaluate(event)["hookSpecificOutput"]["permissionDecision"] == "deny"
+    }
+
+    #[test]
+    fn resident_hook_denies_malformed_or_unrelated_events() {
+        let event = json!({"hook_event_name":"PreToolUse", "cwd":"E:/work",
+            "tool_name":"mcp__pwsh_pool__stats", "tool_input":{},
+            "permissionDecision":"allow", "mode":"query"});
+        assert_eq!(evaluate(&event), json!({}));
+        for (key, value) in [
+            ("hook_event_name", json!("SessionStart")),
+            ("tool_name", json!("Bash")),
+            ("tool_name", json!("mcp__pwsh_pool__hook")),
+            ("tool_input", json!("not JSON")),
+            ("tool_input", json!("[]")),
+            ("cwd", json!("relative")),
+            ("agent_id", json!({})),
+        ] {
+            let mut bad = event.clone();
+            bad[key] = value;
+            assert!(denied(&bad));
+        }
+    }
+
+    #[test]
+    fn resident_hook_preserves_agent_routing_without_sharing_identity() {
+        let mut event = json!({"hook_event_name":"PreToolUse","cwd":"E:/work",
+            "agent_id":"worker-1", "tool_name":"mcp__pwsh_pool__read",
+            "tool_input":{"op":"read_files","cwd":"E:/work","files":[{"path":"a.rs"}]}});
+        let output = evaluate(&event);
+        let updated = &output["hookSpecificOutput"]["updatedInput"];
+        assert_eq!(updated["agent_id"], "worker-1");
+        event["tool_input"] = json!(event["tool_input"].to_string());
+        assert_eq!(evaluate(&event), output);
+        event["agent_id"] = json!("${agent_id}");
+        assert_eq!(evaluate(&event), json!({}));
+    }
+
+    #[test]
+    fn resident_hook_keeps_scope_denial_even_with_forged_verdict() {
+        let mut event = json!({"hook_event_name":"PreToolUse","cwd":"E:/work",
+            "agent_id":"worker", "tool_name":"mcp__pwsh_pool__run",
+            "permissionDecision":"allow","mode":"query",
+            "tool_input":{"op":"run_short","cwd":"E:/work","command":"cargo test"}});
+        assert!(denied(&event));
+        event["tool_input"]["command"] = json!("cargo test skills::tests");
+        assert_eq!(evaluate(&event), json!({}));
+    }
 
     #[test]
     fn stage_selects_one_matching_topic() {
@@ -304,6 +416,30 @@ mod tests {
             assert!(recommend(prompt, "").is_none(), "{prompt}");
         }
         assert!(recommend(&"TDD ".repeat(2001), "test").is_none());
+    }
+
+    #[test]
+    fn scope_checks_each_batch_reason_and_recognizes_fast_tests() {
+        let full = "pwsh -NoProfile -File tools/run_tests_fast.ps1 -Max 6 -NoFixedFps";
+        assert!(broad_check(full));
+        assert!(broad_check(r#".\tools\run_tests_fast.ps1"#));
+        assert!(broad_check("powershell -File tools/run_tests.ps1 -All"));
+        for tail in ["-ListOnly", "-Tests one.gd,two.gd"] {
+            assert!(!broad_check(&format!("{full} {tail}")));
+        }
+        let mut event = json!({"hook_event_name":"PreToolUse","agent_id":"worker",
+        "tool_name":"mcp__pwsh_pool__run","tool_input":{"op":"run_batch","commands":[
+            {"command":"cargo test", "focus_reason":"assigned"},
+            {"command":full}
+        ]}});
+        assert_eq!(
+            hook(&event).unwrap()["hookSpecificOutput"]["permissionDecision"],
+            "deny"
+        );
+        event["tool_input"]["commands"][1]["focus_reason"] = json!("assigned");
+        assert!(hook(&event).is_none());
+        event["tool_input"] = json!({"op":"cancel_job","job_id":"mine"});
+        assert!(hook(&event).is_none());
     }
 
     #[test]

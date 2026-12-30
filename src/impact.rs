@@ -127,9 +127,14 @@ fn report(
     // Match against every affected file before bounding the response.
     let mut selection = select(&impact, &tests, required);
     let mut omitted = BTreeMap::new();
+    if selection["tests"].as_array().unwrap().len() > REPORT_LIMIT {
+        selection["gaps"].as_array_mut().unwrap().push(json!(
+            "候选测试未全部列出，按改动模块缩小范围，核对遗漏项后再判断覆盖。"
+        ));
+    }
     for part in [&mut impact, &mut selection] {
         for (key, value) in part.as_object_mut().unwrap() {
-            let cap = if key == "evidence" { 6 } else { 12 };
+            let cap = if key == "evidence" { 6 } else { REPORT_LIMIT };
             if let Some(items) = value.as_array_mut() {
                 if items.len() > cap {
                     omitted.insert(key.clone(), items.len() - cap);
@@ -458,6 +463,8 @@ fn near<'a>(source: &str, candidates: &[&'a str]) -> Vec<&'a str> {
     matches
 }
 
+const REPORT_LIMIT: usize = 12;
+
 fn select(impact: &Value, tests: &BTreeSet<String>, required: bool) -> Value {
     let mut index = HashMap::<String, Vec<&str>>::new();
     for test in tests {
@@ -500,16 +507,34 @@ fn select(impact: &Value, tests: &BTreeSet<String>, required: bool) -> Value {
         reasons.push("优先选取直接改动或影响分析明确关联的测试。".into());
     }
     let mut exact = 0;
+    let callers: HashSet<_> = impact["direct_dependents"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let high = impact["risk"] == "high";
+    let mut changed_tests: HashSet<_> = changed.iter().filter_map(Value::as_str).collect();
+    let mut caller_tests = callers.clone();
+    let mut caller_gaps = 0;
     let mut loose = false;
     for (path, key, direct) in &sources {
         let candidates = lookup(key);
         let hits = near(path, candidates);
         if !hits.is_empty() {
+            if *direct {
+                changed_tests.extend(hits.iter().copied());
+            } else if callers.contains(path) {
+                caller_tests.extend(hits.iter().copied());
+            }
             chosen.extend(hits);
             exact += 1;
             continue;
         }
         if !direct {
+            if callers.contains(path) {
+                caller_gaps += 1;
+            }
             continue;
         }
         if candidates.is_empty() {
@@ -538,6 +563,29 @@ fn select(impact: &Value, tests: &BTreeSet<String>, required: bool) -> Value {
     }
     let mut seen = HashSet::new();
     chosen.retain(|&p| seen.insert(p));
+    // Prioritize the change itself, then immediate callers, before truncating.
+    let priority = |p: &str| {
+        if changed_tests.contains(p) {
+            0
+        } else if caller_tests.contains(p) {
+            1
+        } else {
+            2
+        }
+    };
+    chosen.sort_by_key(|p| priority(p));
+    let direct_count = chosen.iter().take_while(|p| priority(p) < 2).count();
+    let first_count = if high || direct_count == 0 {
+        chosen.len()
+    } else {
+        direct_count
+    }
+    .min(REPORT_LIMIT);
+    if caller_gaps > 0 {
+        gaps.push(format!(
+            "{caller_gaps} 个直接调用方缺少明确同名测试，核对跨模块断言。"
+        ));
+    }
     if exact > 0 {
         reasons.push(format!(
             "按文件名和所属目录匹配到 {exact} 个源文件的候选测试。"
@@ -565,20 +613,25 @@ fn select(impact: &Value, tests: &BTreeSet<String>, required: bool) -> Value {
         .collect::<HashSet<_>>()
         .len()
         >= 4;
-    let escalate = impact["risk"] == "high" && (uncertain || missing || wide || uncovered);
+    let escalate = high && (uncertain || missing || uncovered || (wide && !gaps.is_empty()));
     if required {
         reasons.push("项目或任务要求完整验收，由主代理集成后统一执行一次。".into());
     } else if escalate {
-        reasons.push("高风险且范围广或验证依据不足，建议集成后统一完整验收。".into());
+        reasons.push("高风险且存在缺口，建议集成后统一完整验收一次，另核实缺口。".into());
+    } else if first_count > 0 && first_count < chosen.len() && first_count < REPORT_LIMIT {
+        reasons.push(format!(
+            "先验前 {first_count} 项，按失败或覆盖缺口补测间接关联项。"
+        ));
     } else if !chosen.is_empty() {
-        reasons.push("优先局部验证并复用当前输入下的有效结果。".into());
+        reasons.push("核对候选断言，仅复用输入未变的有效局部结果。".into());
     }
     if gaps.len() > 24 {
         let extra = gaps.len() - 24;
         gaps.truncate(24);
         gaps.push(format!("另有 {extra} 项缺口未列出。"));
     }
-    json!({"tests":chosen, "full":required || escalate, "reasons":reasons, "gaps":gaps})
+    json!({"tests":chosen, "first_count":first_count, "full":required || escalate,
+           "reasons":reasons, "gaps":gaps})
 }
 
 #[cfg(test)]
@@ -647,6 +700,17 @@ mod tests {
     }
 
     #[test]
+    fn broad_impact_keeps_the_changed_sources_own_test() {
+        let affected: Vec<_> = (0..20).map(|i| format!("tests/test_other{i}.gd")).collect();
+        let mut available = paths(&["tests/test_trip.gd"]);
+        available.extend(affected.clone());
+        let impact = json!({"changed":["trip.gd"],"affected":affected});
+        let result = select(&impact, &available, false);
+        assert_eq!(result["tests"][0], "tests/test_trip.gd");
+        assert_eq!(result["tests"].as_array().unwrap().len(), 21);
+    }
+
+    #[test]
     fn filename_matches_and_ambiguity() {
         let available = paths(&[
             "a/main_test.go",
@@ -663,7 +727,7 @@ mod tests {
         );
         assert_eq!(
             r["tests"],
-            json!(["tests/test_ship.gd", "a/main_test.go", "client_lib.spec.ts"])
+            json!(["a/main_test.go", "client_lib.spec.ts", "tests/test_ship.gd"])
         );
         assert_eq!(r["gaps"].as_array().unwrap().len(), 1);
         let r = select(
@@ -673,6 +737,69 @@ mod tests {
         );
         assert_eq!(r["tests"], json!([]));
         assert_eq!(r["full"], true);
+    }
+
+    #[test]
+    fn local_first_pass_deduplicates_linked_and_named_tests() {
+        let impact = json!({
+            "changed":["route.gd"],
+            "direct_dependents":["boat.gd", "tests/test_route.gd", "unmatched.gd"],
+            "affected":["tests/test_end.gd","tests/test_route.gd","boat.gd","unmatched.gd"],
+            "risk":"medium"
+        });
+        let tests = paths(&[
+            "tests/test_route.gd",
+            "tests/test_boat.gd",
+            "tests/test_end.gd",
+        ]);
+        let r = select(&impact, &tests, false);
+        assert_eq!(
+            r["tests"],
+            json!([
+                "tests/test_route.gd",
+                "tests/test_boat.gd",
+                "tests/test_end.gd"
+            ])
+        );
+        assert_eq!(r["first_count"], 2);
+        assert_eq!(r["gaps"].as_array().unwrap().len(), 1);
+        assert_eq!(r["full"], false);
+    }
+
+    #[test]
+    fn broad_but_matched_scope_stays_targeted_unless_required() {
+        let impact = json!({
+            "changed":["a/one.rs"],"affected":["b/two.rs","c/three.rs","d/four.rs"],
+            "direct_dependents":["b/two.rs"],"risk":"high"
+        });
+        let tests = paths(&[
+            "one_test.rs",
+            "two_test.rs",
+            "three_test.rs",
+            "four_test.rs",
+        ]);
+        let r = select(&impact, &tests, false);
+        assert_eq!(r["first_count"], 4);
+        assert_eq!(r["full"], false);
+        assert_eq!(select(&impact, &tests, true)["full"], true);
+    }
+
+    #[test]
+    fn truncated_candidates_never_instruct_more_than_visible() {
+        let tests: BTreeSet<_> = (0..15).map(|i| format!("tests/test_{i}.gd")).collect();
+        let r = report(
+            &Value::Null,
+            tests.clone(),
+            BTreeSet::new(),
+            2,
+            tests,
+            false,
+            true,
+        );
+        assert_eq!(r["selection"]["first_count"], REPORT_LIMIT);
+        assert_eq!(r["omitted"]["tests"], 3);
+        assert_eq!(r["status"], "partial");
+        assert_eq!(r["executed_tests"], false);
     }
 
     #[test]

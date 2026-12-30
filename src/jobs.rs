@@ -442,6 +442,27 @@ pub(super) fn submit(
     }
     Ok(result)
 }
+// The worker's Wake guard holds JOBS before signalling CHANGED. Checking
+// completion under the same mutex avoids losing a finish between check and wait.
+pub(crate) fn wait_any(ids: &[&str], limit: Duration, cancelled: &AtomicBool) {
+    let table = lock(&JOBS);
+    let _guard = CHANGED
+        .wait_timeout_while(table, limit, |rows| {
+            !cancelled.load(Ordering::Acquire)
+                && ids.iter().all(|id| {
+                    rows.iter()
+                        .find(|(key, _)| key == id)
+                        .is_some_and(|(_, task)| task.done().is_none())
+                })
+        })
+        .unwrap_or_else(|e| e.into_inner());
+}
+
+pub(crate) fn wake_waiters() {
+    let _guard = lock(&JOBS);
+    CHANGED.notify_all();
+}
+
 pub(super) fn job(args: &Value) -> Reply {
     let key = args["job_id"].as_str().ok_or("Missing job_id")?;
     let cancel = match args.get("action").map(Value::as_str) {

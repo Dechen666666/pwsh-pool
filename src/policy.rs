@@ -244,9 +244,13 @@ fn local(path: &Path) -> Result<(), String> {
             _ => return Err("noncanonical directory".into()),
         }
     }
-    let real = key(&path
+    let canonical = path
         .canonicalize()
-        .map_err(|_| "cannot resolve directory")?);
+        .map_err(|_| "cannot resolve directory")?;
+    if crate::files::memory_protected(&canonical) {
+        return Err("memory directories are read-only".into());
+    }
+    let real = key(&canonical);
     if real.strip_prefix("//?/").unwrap_or(&real) != key(path) {
         return Err("use canonical directory".into());
     }
@@ -284,6 +288,11 @@ pub fn target(root: &Path, name: &str) -> Result<PathBuf, String> {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => (),
                 _ => return Err("nested repository requires its own root".into()),
             }
+        }
+    }
+    if let Some(parent) = path.parent() {
+        if parent != root && crate::files::memory_protected(parent) {
+            return Err("memory directories are read-only".into());
         }
     }
     match fs::symlink_metadata(&path) {
@@ -582,6 +591,12 @@ fn verify_group(root: &Path, layout: &Layout) -> Result<(), String> {
             verify_git(root, layout)
         })
         .clone()
+}
+
+/// Only identifies the worktree for an optimistic read token. This grants no
+/// write permission. Transaction commit still performs full workspace validation.
+pub(crate) fn read_identity(root: &Path) -> Result<String, String> {
+    Ok(inspect(root)?.stamp)
 }
 
 pub fn workspace(root: &Path, commit: bool) -> Result<String, String> {

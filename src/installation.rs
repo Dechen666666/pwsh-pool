@@ -11,6 +11,7 @@ pub struct Settings {
     pub exclude: Vec<String>,
     pub linked: Vec<String>,
     pub deny_files: Vec<String>,
+    pub memory_roots: Vec<String>,
     pub heavy: usize,
     pub light: usize,
     pub interactive: usize,
@@ -23,6 +24,7 @@ impl Default for Settings {
             exclude: vec!["e:/workspaces/tools".into()],
             linked: vec!["e:/workspaces/panel".into()],
             deny_files: vec![],
+            memory_roots: vec![],
             heavy: 2,
             light: 4,
             interactive: 4,
@@ -55,6 +57,7 @@ fn parse(bytes: &[u8]) -> Result<Settings, String> {
             "exclude",
             "linked_worktrees",
             "deny_files",
+            "memory_roots",
             "heavy",
             "light",
             "interactive",
@@ -83,6 +86,17 @@ fn parse(bytes: &[u8]) -> Result<Settings, String> {
             })
             .collect()
     };
+    let memory_roots = list("memory_roots")?;
+    for base in &memory_roots {
+        if !matches!(base.rsplit('/').next(), Some("memory" | "memories"))
+            || base[3..].split('/').any(|part| {
+                !matches!(part, ".claude" | ".codex")
+                    && (part.starts_with('.') || crate::files::excluded(part, true))
+            })
+        {
+            return Err("Expected a dedicated memory or memories directory".into());
+        }
+    }
     let roots = list("roots")?;
     if roots.is_empty() {
         return Err("At least one explicit root is required".into());
@@ -93,6 +107,7 @@ fn parse(bytes: &[u8]) -> Result<Settings, String> {
         exclude: list("exclude")?,
         linked: list("linked_worktrees")?,
         deny_files: list("deny_files")?,
+        memory_roots,
         heavy: number("heavy", 2)?,
         light: number("light", 4)?,
         interactive: number("interactive", 4)?,
@@ -138,6 +153,19 @@ mod tests {
         let s = parse(br#"{"roots":["D:/Example"],"exclude":["D:/Example/private"],"light":5}"#)
             .unwrap();
         assert_eq!(s.roots, ["d:/example"]);
+        assert!(s.memory_roots.is_empty());
+        let m = parse(br#"{"roots":["D:/x"],"memory_roots":["C:/u/.claude/projects/p/Memory"]}"#)
+            .unwrap();
+        assert_eq!(m.memory_roots, ["c:/u/.claude/projects/p/memory"]);
+        for bad in [
+            "C:/u/.claude",
+            "E:/a/../memory",
+            "C:/u/.ssh/memory",
+            "memory",
+        ] {
+            let v = serde_json::json!({"roots":["D:/x"],"memory_roots":[bad]});
+            assert!(parse(v.to_string().as_bytes()).is_err());
+        }
         assert_eq!((s.light, s.heavy), (5, 2));
     }
 }

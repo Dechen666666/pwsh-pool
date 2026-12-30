@@ -4,6 +4,9 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::time::Instant;
 
+#[path = "batch.rs"]
+mod batch;
+
 type Reply = Result<Value, String>;
 pub fn base(name: &str, a: &Value) -> Reply {
     crate::call(name, a)
@@ -18,7 +21,8 @@ fn validate(name: &str, a: &Value) -> Result<(), String> {
         .ok_or("Unknown primitive")?;
     let shape = &spec["inputSchema"];
     if !crate::valid(a, shape, shape) {
-        return Err(format!("Invalid arguments for {name}"));
+        let detail = crate::validation_error(a, shape, shape);
+        return Err(format!("Invalid arguments for {name}: {detail}"));
     }
     Ok(())
 }
@@ -51,13 +55,26 @@ fn primitive(name: &str, a: &Value, internal: bool) -> Reply {
         }
         return graph::lookup(a, internal);
     }
+    guarded(name, a, internal)
+}
+
+fn guarded(name: &str, a: &Value, internal: bool) -> Reply {
     if let Err(why) = guard::before(name, a) {
-        return Ok(json!({"ok":false,"executed":false,"focus":why}));
+        let mut result = json!({"ok":false,"executed":false,"focus":why});
+        if why.starts_with("A matching check exited with code 0.") {
+            result["previous_check"] = json!({"exit_code":0,"within_seconds":180,
+                "basis":"Matching command and workspace metadata, clean output. Historical only. Verify affected inputs and run mandatory final checks with focus_reason."});
+        }
+        return Ok(result);
     }
     if internal {
         metrics::sent();
     }
-    let mut result = base(name, a);
+    let mut result = if !internal && matches!(name, "read_files" | "inspect_files") {
+        crate::files::dispatch_versioned(name, a)
+    } else {
+        base(name, a)
+    };
     guard::after(name, a, result.as_ref().unwrap_or(&Value::Null));
     if let Ok(v) = &mut result {
         guard::display(name, a, v);
@@ -75,8 +92,15 @@ fn primitive(name: &str, a: &Value, internal: bool) -> Reply {
 }
 
 pub fn inner(name: &str, a: &Value) -> Reply {
+    measured(name, || {
+        check_memory_cwd(name, a)?;
+        primitive(name, a, true)
+    })
+}
+
+fn measured(name: &str, invoke: impl FnOnce() -> Reply) -> Reply {
     let start = Instant::now();
-    let r = primitive(name, a, true);
+    let r = invoke();
     if let Ok(v) = &r {
         let info = recovery::classify(name, v);
         metrics::record(
@@ -92,8 +116,80 @@ pub fn inner(name: &str, a: &Value) -> Reply {
     r
 }
 
+// A batch shares a single cwd. Check it once before dispatching any worker.
+fn check_memory_cwd(name: &str, a: &Value) -> Result<(), String> {
+    use std::path::{Component, Path, Prefix};
+    let Some(cwd) = a["cwd"].as_str() else {
+        return Ok(());
+    };
+    if matches!(name, "read_files" | "inspect_files")
+        || crate::installation::get().memory_roots.is_empty()
+    {
+        return Ok(());
+    }
+    let path = Path::new(cwd);
+    if !path.is_absolute()
+        || !matches!(path.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_)))
+    {
+        return Err("cwd must be an absolute local drive path".into());
+    }
+    let protected = if matches!(name, "run_short" | "start_long" | "run_batch") {
+        let real = path
+            .canonicalize()
+            .map_err(|_| "Cannot verify shell cwd against read-only memory roots")?;
+        crate::files::memory_protected(&real)
+    } else {
+        crate::files::memory_protected(path)
+    };
+    if protected {
+        return Err(
+            "Forbidden memory cwd: use read_files or inspect_files with named Markdown files"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+// Reject the entire request before starting a sibling command or committing edits.
+fn check_idle(name: &str, a: &Value) -> Result<(), String> {
+    let items = match name {
+        "run_short" | "start_long" | "edit_and_check" => std::slice::from_ref(a),
+        "run_batch" => a["commands"].as_array().map_or(&[][..], Vec::as_slice),
+        _ => return Ok(()),
+    };
+    if items.iter().any(|item| {
+        item["command"]
+            .as_str()
+            .is_some_and(crate::routing::idle_command)
+    }) {
+        return Err(crate::routing::IDLE_REASON.into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn idle_preflight_covers_every_command_before_dispatch() {
+    let idle = json!({"command":"Start-Sleep -Seconds 5"});
+    let expected = Err(crate::routing::IDLE_REASON.to_owned());
+    for name in ["run_short", "start_long", "edit_and_check"] {
+        assert_eq!(check_idle(name, &idle), expected);
+    }
+    let batch = json!({"commands":[{"command":"pwd"}, idle]});
+    assert_eq!(check_idle("run_batch", &batch), expected);
+    assert!(check_idle("wait_for", &idle).is_ok());
+    assert!(check_idle("run_short", &json!({"command":"sleep 1; echo done"})).is_ok());
+}
+
 fn dispatch(name: &str, a: &Value) -> Reply {
+    check_idle(name, a)?;
+    check_memory_cwd(name, a)?;
     match name {
+        "run_batch" => batch::run(a),
+        "cancel_job" => {
+            let request = json!({"job_id":a["job_id"],"action":"cancel"});
+            primitive("job", &request, false)
+        }
         "context_pack" => crate::context::run(a),
         "parallel_batch" | "execute_pipeline" => crate::pipeline::run(name, a),
         "edit_and_check" | "collect_jobs" => crate::checks::run(name, a),
@@ -159,6 +255,10 @@ pub fn execute(name: &str, a: &Value) -> (Value, bool) {
                 .or_insert_with(|| json!(start.elapsed().as_secs_f64() * 1000.));
         }
     }
+    crate::wait::advise(name, a, &mut b);
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        crate::finish::advise(name, a, &mut b);
+    }));
     metrics::record(name, start, status, &b, false);
     (b, failed)
 }

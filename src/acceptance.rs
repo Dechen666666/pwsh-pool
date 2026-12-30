@@ -57,7 +57,7 @@ fn requirements(value: &Value) -> Result<&[Value], String> {
 pub(crate) fn invalidate(row: &mut Value) {
     if let Some(fields) = row.as_object_mut() {
         fields.insert("status".into(), json!("unverified"));
-        for key in ["evidence", "implementation", "bindings"] {
+        for key in ["evidence", "implementation", "bindings", "failed_rounds"] {
             fields.remove(key);
         }
     }
@@ -128,6 +128,12 @@ pub(crate) fn apply(
             } else {
                 text(&data["evidence"], 512)?
             };
+            if status == "failed" && (row["status"] != status || row["evidence"] != evidence) {
+                let rounds = row["failed_rounds"].as_u64().unwrap_or(0);
+                row["failed_rounds"] = json!(rounds.saturating_add(1));
+            } else if matches!(status, "unverified" | "passed") {
+                row.as_object_mut().unwrap().remove("failed_rounds");
+            }
             row["status"] = json!(status);
             row["evidence"] = json!(evidence);
             if status == "implemented" {
@@ -192,6 +198,7 @@ pub(crate) fn summary(state: &Value) -> Result<Value, String> {
         if status != "passed" {
             gaps.push(json!({
                 "id":row["id"], "status":status,
+                "failed_rounds":row["failed_rounds"].as_u64().unwrap_or(0),
                 "title":row["title"].as_str().unwrap_or_default(),
                 "verify":row["verify"].as_str().unwrap_or_default()
             }));

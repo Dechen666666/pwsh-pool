@@ -267,6 +267,36 @@ pub fn classify(tool: &str, body: &Value) -> Value {
     if present(&body["do_not_retry_edit"]) {
         return outcome("unknown", "unconfirmed_edit", VERIFY);
     }
+    if name == "run_batch" && body["results"].is_array() {
+        if body["ok"] == false || status == "failed" {
+            return outcome(
+                "failed",
+                "batch_failure",
+                "Check each result. Collect existing job IDs and never replay the batch.",
+            );
+        }
+        if status == "running" {
+            return outcome(
+                "running",
+                "batch_running",
+                "Collect only unfinished results by job ID. Do not resubmit.",
+            );
+        }
+        if partial(body) || status == "partial" {
+            return outcome(
+                "partial",
+                "batch_output",
+                "Read missing output by job ID. Keep successful results.",
+            );
+        }
+    }
+    if name == "cancel_job" && body["cancelled"] == true && body["running"] == false {
+        return outcome(
+            "completed",
+            "cancellation_confirmed",
+            "Cancellation confirmed. Check for any earlier effects of the command.",
+        );
+    }
     if present(&body["cancelled"]) || status == "cancelled" {
         return outcome(
             "failed",
@@ -599,6 +629,18 @@ mod tests {
                 page[key] = json!(false);
             }
         }
+    }
+
+    #[test]
+    fn batch_failure_preserves_inflight_work_and_cancel_is_a_request() {
+        let mixed = json!({"ok":false,"status":"failed","results":[
+            {"exit_code":1},{"running":true,"job_id":"in-flight"}
+        ]});
+        let failure = classify("run_batch", &mixed);
+        assert_eq!(failure["category"], "batch_failure");
+        let cancelled = json!({"cancelled":true,"running":false,"exit_code":-1});
+        assert_eq!(classify("cancel_job", &cancelled)["status"], "completed");
+        assert_eq!(classify("job", &cancelled)["status"], "failed");
     }
 
     #[test]

@@ -38,13 +38,37 @@ pub fn payload(cwd: &str, command: &str, shell: &str) -> Vec<u8> {
 }
 
 const READ_TOOLS: &[&str] = &[
-    "tr", "pwd", "echo", "cat", "head", "tail", "cut", "grep", "wc", "sed", "ls", "sleep",
-    "basename", "dirname", "uname", "whoami",
+    "tr", "pwd", "echo", "cat", "head", "tail", "cut", "grep", "wc", "sed", "ls", "basename",
+    "dirname", "uname", "whoami",
 ];
 const POSIX: &[&str] = &[
     "export", "unset", "cd", "printf", "awk", "sort", "find", "xargs", "bash", "sh", "git", "rg",
     "diff", "test", "env", "du", "date", "which", "true", "false", "for", "while", "set", "source",
+    "sleep",
 ];
+
+pub(crate) const IDLE_REASON: &str = "PWSH_POOL_ROUTE: 本次调用未执行。请移除纯等待命令，先做独立工作。确需结果时用 wait 的 job、collect_jobs 或 wait_for 等原任务或条件，不要重交已启动的任务。";
+
+// Match only a standalone literal delay. A command that also does work must
+// keep its original shell semantics (e.g. a test exercising cancellation).
+pub(crate) fn idle_command(command: &str) -> bool {
+    let input = command.trim();
+    if !input.starts_with(['s', 'S', 't', 'T', '/']) {
+        return false;
+    }
+    static DELAY: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?i)^(?:(?:(?:/(?:usr/)?bin/)?sleep(?:\.exe)?|start-sleep)[ \t]+",
+            r"(?:(?:-(?:s|seconds|m|ms|milliseconds)(?:[ \t]+|:[ \t]*)|--[ \t]+))?",
+            r#"(?:['"]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)[smhd]?['"]?)"#,
+            r"(?:[ \t]+(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)[smhd]?)*",
+            r"|timeout(?:\.exe)?[ \t]+/t[ \t]+[0-9]+(?:[ \t]+/nobreak)?)",
+            r"[ \t]*;?[ \t]*(?:#[^\r\n]*)?$"
+        ))
+        .unwrap()
+    });
+    DELAY.is_match(input)
+}
 
 static LONG: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
@@ -192,9 +216,6 @@ pub fn pipeline(command: &str) -> Option<String> {
         pos = token.end();
         match token.as_str() {
             op @ ("|" | ";" | "&&") => {
-                if words.first() == Some(&"sleep") {
-                    return None;
-                }
                 pieces.push(render(&words)?);
                 pieces.push(op.to_owned());
                 words.clear();
@@ -217,7 +238,7 @@ pub fn pipeline(command: &str) -> Option<String> {
             _ => return None,
         }
     }
-    if pos != command.len() || (!pieces.is_empty() && words.first() == Some(&"sleep")) {
+    if pos != command.len() {
         return None;
     }
     pieces.push(render(&words)?);
@@ -230,12 +251,12 @@ use std::path::{Path, PathBuf};
 
 const Q_START: &str = "按授权分工，尊重指定人数。独立组同轮连续派出，不在派发之间查询状态。纯协调不发现工具。每组只交代目标、目录、独占文件、必要接口和限制、局部验收。统一集成。";
 const Q_CHILD: &str = "只在分工内执行，不转派。用自己的连接编辑，局部验收。冲突停报，不回退他人改动。完成一次汇报结果和阻塞。";
-const Q_COMMON: &str = "按需发现 pwsh_pool。混合读用 inspect_files，普通读搜不用原生 Shell。改源码直接 edit_snapshot、batch_edit，verified 后不重复读。真实权限拒绝停止。";
+const Q_COMMON: &str = "按需发现 pwsh_pool。混合读用 inspect_files，普通读搜不用原生 Shell。读源码已含 version 时同连接直接 batch_edit，否则先 edit_snapshot，verified 后不重复读。真实权限拒绝停止。";
 const Q_ROUTE: &str = "PWSH_POOL_ROUTE: 本次原生只读命令未执行。请先发现 pwsh_pool，合并查询用 inspect_files，单纯读取用 read_files，查找用 search_files。需保留管道语义时用 run_short。不要重复原生命令。实际权限拒绝须停止。仅工具确实缺失或离线时才按原有回退规则处理。";
-const S_GUIDE: &str = "Claude 命令只用 pwsh_pool.run_short 或 start_long + job，禁原生 Shell。混合读用 inspect_files。缺 MCP 或权限被拒则停。";
+const S_GUIDE: &str = "Claude 命令只用 pwsh_pool 的 run_short、run_batch 或 start_long + job，禁原生 Shell。混合读用 inspect_files。缺 MCP 或权限被拒则停。";
 const S_LEAD: &str = "按需分工，用户指定人数优先。一次批量能完成的小改默认自己做。已知边界时，同轮并发发出独立 Agent，每份只写目标、工作根、独占文件、必要接口和限制、局部验收。不贴其他组清单或工具教程。纯协调不用 ToolSearch，完成后统一验收。";
-const S_CHILD: &str = "只做分配文件和局部验收，不再委派。缺编辑工具才一次 ToolSearch select:mcp__pwsh_pool__edit_snapshot,mcp__pwsh_pool__batch_edit。同连接取版本并批量写，verified 后不重复读。冲突立即停报，完成仅报改动、验证、阻塞。";
-const S_ROUTE: &str = "PWSH_POOL_ROUTE: use pwsh_pool.edit_snapshot then batch_edit on the assigned sources. No shell writes. Stop on unavailable tools, protected paths or permission denial.";
+const S_CHILD: &str = "只做分配文件和局部验收，不再委派。同连接读到 version 后直接 batch_edit，否则先 edit_snapshot。缺工具时才用 ToolSearch，verified 后不重复读。冲突立即停报，完成仅报改动、验证、阻塞。";
+const S_ROUTE: &str = "PWSH_POOL_ROUTE: use batch_edit with the read version on this connection, or get edit_snapshot first. No shell writes. Stop on unavailable tools, protected paths or permission denial.";
 const PLAN: &str = "多组写入涉及同一工作树且归属重叠或权重不均时，主代理先用 pwsh_pool.plan_tasks 分配独占文件和输出。仅按授权派工。";
 
 fn read_segment(words: &[&str], piped: bool) -> bool {
@@ -369,6 +390,29 @@ fn git_scope(dir: &Path) -> bool {
     })
 }
 
+/// Share the same command boundaries between source protection and scope checks.
+/// Missing or malformed arguments are rejected by the server's tool schema.
+pub(crate) fn run_items<'a>(tool: &str, args: &'a Value) -> &'a [Value] {
+    let operation = match tool {
+        "mcp__pwsh_pool__run" => args["op"].as_str().unwrap_or("run_short"),
+        "mcp__pwsh_pool__run_batch" => "run_batch",
+        "mcp__pwsh_pool__run_short" | "mcp__pwsh_pool__start_long" => "run_short",
+        _ => return &[],
+    };
+    match operation {
+        "run_batch" => args["commands"].as_array().map_or(&[], Vec::as_slice),
+        "run_short" | "start_long" => std::slice::from_ref(args),
+        _ => &[],
+    }
+}
+
+fn scripted_write(items: &[Value]) -> bool {
+    items
+        .iter()
+        .filter_map(|item| item["command"].as_str())
+        .any(policy::scripted_write)
+}
+
 fn decision(mode: &str, event: &Value) -> Result<Value, ()> {
     let kind = event["hook_event_name"].as_str().ok_or(())?;
     let claude = mode == "claude";
@@ -383,7 +427,7 @@ fn decision(mode: &str, event: &Value) -> Result<Value, ()> {
             msg.push_str(PLAN);
         }
         if crate::compact_mode() {
-            msg="使用 pwsh_pool 的 read、run、wait、edit、graph、plan、task、stats。前五项用 op 选择原操作。读搜按需，编辑先用 edit 的 edit_snapshot 再 batch_edit；待完成命令凭 job_id 调 wait，禁止重交。".to_owned();
+            msg = "使用 pwsh_pool 的 read、run、wait、edit、graph、plan、task、stats。前五项用 op。read_files 或 inspect_files 返回 version 且覆盖全部目标时，同连接直接 batch_edit，否则先 edit_snapshot。独立短命令用 run_batch，commands 每项带 command。wait 只查询，禁止重交，取消自己的任务用 run 的 cancel_job。".to_owned();
             if lead {
                 msg.push_str(S_LEAD);
                 msg.push_str("需要划分多组写入时调用 plan。")
@@ -391,6 +435,7 @@ fn decision(mode: &str, event: &Value) -> Result<Value, ()> {
                 msg.push_str("只做分配文件和局部验收，不再委派。")
             }
         }
+        msg.push_str("只补读缺口，验证受影响范围。长测期间只做必要独立工作，否则等原任务。多项验收用 task，收尾 stage=finish 只补阻塞缺口，最终验收真跑，齐备即交付。");
         return Ok(json!({"hookEventName":kind,"additionalContext":msg}));
     }
     if kind != "PreToolUse" {
@@ -399,6 +444,13 @@ fn decision(mode: &str, event: &Value) -> Result<Value, ()> {
     let tool = event["tool_name"].as_str().ok_or(())?;
     let args = &event["tool_input"];
     let arg = |key: &str| args[key].as_str().filter(|s| !s.is_empty());
+    if (matches!(tool, "Bash" | "PowerShell") && arg("command").is_some_and(idle_command))
+        || run_items(tool, args)
+            .iter()
+            .any(|item| item["command"].as_str().is_some_and(idle_command))
+    {
+        return Ok(deny(IDLE_REASON));
+    }
     if claude
         && (matches!(
             tool,
@@ -443,24 +495,16 @@ fn decision(mode: &str, event: &Value) -> Result<Value, ()> {
             .filter(|v| !v.is_empty())
             .unwrap_or("."),
     );
-    if claude
-        && matches!(
-            tool,
-            "mcp__pwsh_pool__run_short" | "mcp__pwsh_pool__start_long" | "mcp__pwsh_pool__run"
-        )
-    {
+    if scripted_write(run_items(tool, args)) {
         let dir = absolute(cwd, arg("cwd").unwrap_or("."))?;
-        if policy::in_scope(&dir)
-            && policy::scripted_write(arg("command").ok_or(())?)
-            && git_scope(&dir)
-        {
+        if policy::in_scope(&dir) && git_scope(&dir) {
             return Ok(deny(S_ROUTE));
         }
     }
     if claude && matches!(tool, "Read" | "Glob" | "Grep") {
         let path = absolute(cwd, arg("file_path").or_else(|| arg("path")).unwrap_or("."))?;
         if policy::in_scope(&path) && (tool != "Read" || policy::source_name(&path)) {
-            return Ok(deny("PWSH_POOL_ROUTE: read/search project sources with pwsh_pool.read_files, inspect_files or search_files. Use edit_snapshot before edits. Stop if unavailable."));
+            return Ok(deny("PWSH_POOL_ROUTE: read/search project sources with pwsh_pool.read_files, inspect_files or search_files. Use the read version for batch_edit or request edit_snapshot. Stop if unavailable."));
         }
     }
     if !matches!(tool, "apply_patch" | "Edit" | "MultiEdit" | "Write") {
@@ -505,21 +549,106 @@ pub fn route(mode: &str) -> Result<(), ()> {
         return Err(());
     }
     let event: Value = serde_json::from_slice(&data).map_err(|_| ())?;
-    let mut result = decision(mode, &event)?;
-    if crate::compact_mode() && result["permissionDecision"] == "deny" {
-        result["permissionDecisionReason"]=json!("PWSH_POOL_ROUTE: 未执行。读搜用 read，命令用 run，改源码用 edit，op 先 edit_snapshot 再 batch_edit。权限或工具不可用时停止。");
+    let output = route_event(mode, &event)?;
+    writeln!(io::stdout().lock(), "{output}").map_err(|_| ())
+}
+
+pub(crate) fn route_event(mode: &str, event: &Value) -> Result<Value, ()> {
+    if !matches!(mode, "query" | "source" | "claude") {
+        return Err(());
+    }
+    let mut result = decision(mode, event)?;
+    if crate::compact_mode()
+        && result["permissionDecision"] == "deny"
+        && result["permissionDecisionReason"] != IDLE_REASON
+    {
+        result["permissionDecisionReason"]=json!("PWSH_POOL_ROUTE: 未执行。读搜用 read，命令用 run，改源码用 edit 的 batch_edit，同连接无目标 version 时先 edit_snapshot。权限或工具不可用时停止。");
     }
     let output = if result.get("hookEventName").is_some() {
         json!({"hookSpecificOutput":result})
     } else {
         json!({})
     };
-    writeln!(io::stdout().lock(), "{output}").map_err(|_| ())
+    Ok(output)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_literal_delays_are_idle() {
+        for cmd in [
+            "sleep 1",
+            " /bin/sleep .5s 1m ",
+            "Start-Sleep -Milliseconds 250; # poll",
+            "start-sleep -Seconds:1.5",
+            "sleep -s 2",
+            "timeout.exe /T 10 /nobreak",
+        ] {
+            assert!(idle_command(cmd), "{cmd}");
+        }
+        for cmd in [
+            "sleep 40; echo done",
+            "Start-Sleep 1\nWrite-Output ok",
+            "sleep 1 && cargo test",
+            "sleep 1 # note\npytest",
+            "timeout 3 pytest",
+            "Wait-Process -Id 42",
+            "echo sleep 1",
+            "sleep --help",
+        ] {
+            assert!(!idle_command(cmd), "{cmd}");
+        }
+        assert!(pipeline("sleep 1").is_none());
+        assert_eq!(select("sleep 1; echo done", "auto"), Ok("bash"));
+    }
+
+    #[test]
+    fn hook_keeps_actionable_idle_reason() {
+        for (tool, args) in [
+            ("Bash", json!({"command":"sleep 2"})),
+            ("PowerShell", json!({"command":"Start-Sleep 2"})),
+            ("mcp__pwsh_pool__start_long", json!({"command":"sleep 2"})),
+            (
+                "mcp__pwsh_pool__run",
+                json!({"op":"run_batch","commands":[{"command":"pwd"},{"command":"sleep 2"}]}),
+            ),
+        ] {
+            let event = json!({"hook_event_name":"PreToolUse","tool_name":tool,"tool_input":args});
+            for mode in ["query", "source", "claude"] {
+                let out = route_event(mode, &event).unwrap();
+                assert_eq!(out["hookSpecificOutput"]["permissionDecision"], "deny");
+                assert_eq!(
+                    out["hookSpecificOutput"]["permissionDecisionReason"],
+                    IDLE_REASON
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn command_routes_check_all_items_and_ignore_cancellation() {
+        let args = json!({"op":"run_batch","commands":[
+            {"command":"git status"}, {"command":"echo 0 > f.ts"}
+        ]});
+        for tool in ["mcp__pwsh_pool__run", "mcp__pwsh_pool__run_batch"] {
+            let items = run_items(tool, &args);
+            assert_eq!(items.len(), 2);
+            assert!(!scripted_write(&items[..1]));
+            assert!(scripted_write(items));
+        }
+        let single = json!({"command":"echo 0 > f.ts"});
+        assert!(scripted_write(run_items(
+            "mcp__pwsh_pool__run_short",
+            &single
+        )));
+        for mode in ["source", "claude"] {
+            let evt = json!({"hook_event_name":"PreToolUse","tool_name":"mcp__pwsh_pool__run",
+                "tool_input":{"op":"cancel_job","job_id":"mine"}});
+            assert_eq!(decision(mode, &evt), Ok(json!({})));
+        }
+    }
 
     #[test]
     fn framing() {

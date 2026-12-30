@@ -45,18 +45,129 @@ type Versions = VecDeque<Arc<Snapshot>>;
 struct Sessions(VecDeque<(PathBuf, Versions)>);
 static POOL: Mutex<Sessions> = Mutex::new(Sessions(VecDeque::new()));
 
+// Opportunistic read tokens must not evict explicit edit_snapshot reservations.
+// Keep at most 8 MiB of file data per root in this separate, four-root cache.
+const READ_BUDGET: usize = 2 * BATCH;
+const READ_PREFIX: &str = "r:";
+static READ_POOL: Mutex<Sessions> = Mutex::new(Sessions(VecDeque::new()));
+
+fn registry(version: &str) -> &'static Mutex<Sessions> {
+    if version.starts_with(READ_PREFIX) {
+        &READ_POOL
+    } else {
+        &POOL
+    }
+}
+
+fn byte_count(before: &Before) -> usize {
+    before.values().flatten().map(Vec::len).sum()
+}
+
+// Only the direct read/inspect path builds this candidate. No journal or locks
+// are created by reading. A subsequent edit still validates every dependency
+// under transaction locks, including bytes outside the displayed slices.
+pub(crate) struct ReadVersion {
+    root: PathBuf,
+    identity: String,
+    stamps: transaction::Stamps,
+    before: Before,
+}
+
+impl ReadVersion {
+    pub(crate) fn new(
+        root: &Path,
+        names: &[&str],
+        opened: &[Res<(std::fs::File, u64)>],
+    ) -> Option<Self> {
+        if !(1..=24).contains(&names.len())
+            || names.len() != opened.len()
+            || !policy::in_scope(root)
+        {
+            return None;
+        }
+        let mut total = 0;
+        let mut seen = HashSet::new();
+        for (&name, item) in names.iter().zip(opened) {
+            let (_, size) = item.as_ref().ok()?;
+            policy::validate(name).ok()?;
+            if *size > LIMIT as u64 || !seen.insert(name.to_lowercase()) {
+                return None;
+            }
+            total += *size;
+        }
+        if total > BATCH as u64 {
+            return None;
+        }
+        // Commit still performs full Git validation. Reads only pin the layout.
+        let identity = policy::read_identity(root).ok()?;
+        let mut stamps = transaction::Stamps::new();
+        for (&name, item) in names.iter().zip(opened) {
+            let path = policy::target(root, name).ok()?;
+            let (file, _) = item.as_ref().ok()?;
+            let stamp = transaction::read_stamp(file, &path).ok()?;
+            stamps.insert(name.to_owned(), Some(stamp));
+        }
+        Some(Self {
+            root: root.to_owned(),
+            identity,
+            stamps,
+            before: Before::new(),
+        })
+    }
+
+    pub(crate) fn record(&mut self, name: &str, raw: Vec<u8>) {
+        self.before.insert(name.to_owned(), Some(raw));
+    }
+
+    pub(crate) fn attach(self, body: &mut Value) {
+        if body["exit_code"] != 0
+            || body["truncated"] != false
+            || body["skipped"] != 0
+            || self.before.is_empty()
+            || self.before.keys().ne(self.stamps.keys())
+            || policy::confirm(&self.root, &self.identity).is_err()
+        {
+            return;
+        }
+        let snap = Arc::new(Snapshot {
+            version: format!("{READ_PREFIX}{}", Uuid::new_v4().simple()),
+            created: Instant::now(),
+            identity: self.identity,
+            before: self.before,
+            stamps: self.stamps,
+        });
+        let Ok(mut store) = READ_POOL.lock() else {
+            return;
+        };
+        let saved = store.save(self.root, &snap);
+        drop(store);
+        if saved.is_ok() {
+            body["version"] = json!(snap.version);
+            body["expires_in_s"] = json!(TTL.as_secs());
+        }
+    }
+}
+
 impl Sessions {
     // The caller keeps the evicted buffers until after releasing the registry lock.
     fn save(&mut self, root: PathBuf, snap: &Arc<Snapshot>) -> Res<Versions> {
         let mut retired = Versions::new();
         let mut items = if let Some(i) = self.0.iter().position(|e| e.0 == root) {
-            if self.0[i].1.len() >= 12 {
-                let j = self.0[i]
-                    .1
+            let versions = &mut self.0[i].1;
+            let mut excess = if snap.version.starts_with(READ_PREFIX) {
+                let saved: usize = versions.iter().map(|v| byte_count(&v.before)).sum();
+                (saved + byte_count(&snap.before)).saturating_sub(READ_BUDGET)
+            } else {
+                0
+            };
+            while versions.len() >= 12 || excess > 0 {
+                let j = versions
                     .iter()
                     .position(|s| Arc::strong_count(s) == 1)
                     .ok_or("all snapshots busy")?;
-                retired.push_back(self.0[i].1.remove(j).unwrap());
+                let old = versions.remove(j).unwrap();
+                excess = excess.saturating_sub(byte_count(&old.before));
+                retired.push_back(old);
             }
             self.0.remove(i).unwrap().1
         } else {
@@ -419,7 +530,8 @@ fn edit(root: &Path, args: &Value) -> Res<Value> {
         .get("preview")
         .map_or(Some(false), Value::as_bool)
         .ok_or("invalid preview")?;
-    let snap = POOL
+    let pool = registry(version);
+    let snap = pool
         .lock()
         .map_err(|_| "snapshot registry unavailable")?
         .reserve(root, version)?;
@@ -461,7 +573,7 @@ fn edit(root: &Path, args: &Value) -> Res<Value> {
         .collect::<Res<Vec<_>>>()?;
     // A real commit is single-use even if the writer fails or unwinds. This
     // also frees a registry slot while durable I/O is still in flight.
-    POOL.lock()
+    pool.lock()
         .map_err(|_| "snapshot registry unavailable")?
         .consume(root, &snap)?;
     let outcome = snap.commit(root, &after, false)?;
@@ -587,6 +699,26 @@ mod tests {
             before: Before::new(),
             stamps: transaction::Stamps::default(),
         })
+    }
+
+    #[test]
+    fn read_versions_use_a_separate_bounded_cache() {
+        assert!(!std::ptr::eq(registry("r:token"), registry("token")));
+        let root = Path::new("E:/Workspaces/sample");
+        let mut store = Sessions::default();
+        for i in 0..3 {
+            let mut snap = token(i);
+            let entry = Arc::get_mut(&mut snap).unwrap();
+            entry.version = format!("r:{i}");
+            entry.before.insert("a.rs".into(), Some(vec![0; BATCH]));
+            store.save(root.to_owned(), &snap).unwrap();
+        }
+        assert!(store.reserve(root, "r:0").is_err());
+        let hold = store.reserve(root, "r:1").unwrap();
+        assert!(store.reserve(root, "r:1").is_err());
+        store.consume(root, &hold).unwrap();
+        assert!(store.reserve(root, "r:1").is_err());
+        assert!(store.reserve(root, "r:2").is_ok());
     }
 
     #[test]

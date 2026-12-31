@@ -6,6 +6,7 @@ const GROUPS: &[(&str, &[&str], &str)] = &[
     (
         "read",
         &[
+            "check_call",
             "read_files",
             "search_files",
             "inspect_files",
@@ -13,7 +14,7 @@ const GROUPS: &[(&str, &[&str], &str)] = &[
             "parallel_batch",
             "execute_pipeline",
         ],
-        "For unfamiliar code start with context_pack(query=symbol) using Graphify and source confirmation. Prefer exact lines. Graph guides return partial source without version. All reads count. At a checkpoint narrow the request. Only for necessary review use focus_reason: final:gap | action | pass criterion. Eligible Git reads via read_files or inspect_files return version for edit. Nested items and steps use native names and args without cwd.",
+        "Use read_files for .md too. If unsure, check_call(target=group, arguments=object) validates schema only, without execution. For unfamiliar code start with context_pack(query=symbol) using Graphify and source confirmation. Prefer exact lines. Graph guides return partial source without version. All reads count. At a checkpoint narrow the request. Only for necessary review use focus_reason: final:gap | action | pass criterion. Eligible Git reads via read_files or inspect_files return version for edit. Nested items and steps use native names and args without cwd.",
     ),
     (
         "run",
@@ -27,8 +28,8 @@ const GROUPS: &[(&str, &[&str], &str)] = &[
     ),
     (
         "edit",
-        &["edit_snapshot", "batch_edit", "edit_and_check"],
-        "Use read version and edits on the same connection at Git root. For new files or missing/stale version use edit_snapshot, review conflicts first. Add one scoped command for edit_and_check. Never retry writes blindly.",
+        &["preflight", "edit_snapshot", "batch_edit", "edit_and_check"],
+        "Check files[].editability first. For unknown risks only use preflight(cwd,files=[{path}]) without authorization. Use read version and edits on the same connection at Git root. For new files or missing/stale version use edit_snapshot, review conflicts first. Add one scoped command for edit_and_check. Never retry writes blindly.",
     ),
     (
         "graph",
@@ -136,6 +137,21 @@ pub fn expand(name: &str, a: &Value) -> Result<(String, Value), String> {
         (_, Some(Value::String(op))) if ops.contains(&op.as_str()) => op,
         _ => return Err(format!("{name}.op must be one of {}", ops.join(", "))),
     };
+    // Shared clients may attach their worker label to any call in the group.
+    if matches!(
+        op.as_str(),
+        "preflight"
+            | "check_call"
+            | "batch_edit"
+            | "edit_and_check"
+            | "run_short"
+            | "start_long"
+            | "run_batch"
+            | "cancel_job"
+    ) && args.get("agent_id").is_some_and(Value::is_string)
+    {
+        args.remove("agent_id");
+    }
     // Compact wait must stay read-only even when a client skips schema validation.
     if name == "wait"
         && args

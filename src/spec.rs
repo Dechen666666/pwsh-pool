@@ -2,6 +2,17 @@
 use serde_json::{json, Value};
 
 pub fn extend(tools: &mut Vec<Value>) {
+    if crate::compact_mode() || cfg!(test) {
+        tools.push(json!({"name":"preflight","description":"Inspect edit capability without authorizing any write.",
+            "inputSchema":{"type":"object","additionalProperties":false,"required":["cwd","files"],"properties":{
+                "cwd":{"type":"string","minLength":3},"files":{"type":"array","minItems":1,"maxItems":24,
+                "items":{"type":"object","additionalProperties":false,"required":["path"],
+                "properties":{"path":{"type":"string","minLength":1,"maxLength":768}}}}}}}));
+        tools.push(json!({"name":"check_call","description":"Validate a compact call without dispatch.",
+            "inputSchema":{"type":"object","additionalProperties":false,"required":["target","arguments"],"properties":{
+                "target":{"type":"string","enum":["read","run","wait","edit","graph","plan","task","stats"]},
+                "arguments":{"type":"object","additionalProperties":true}}}}));
+    }
     for t in tools.iter_mut() {
         match t["name"].as_str().unwrap_or("") {
             "read_files" | "inspect_files" | "search_files" | "edit_snapshot" | "run_short"

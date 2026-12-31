@@ -1,8 +1,10 @@
 //! Bounded JSON-RPC transport for native and composite stdio tools.
 mod acceptance;
+mod advice;
 mod background;
 mod bell;
 mod broker;
+mod capability;
 mod capacity;
 mod compact;
 mod compat;
@@ -30,6 +32,8 @@ mod files;
 mod graph;
 mod guard;
 mod guide;
+mod guide14;
+mod history;
 mod impact;
 mod ledger;
 mod metrics;
@@ -215,7 +219,7 @@ fn request(mut msg: Value) {
             reply(
                 &id,
                 json!({"protocolVersion":v,"capabilities":{"tools":{"listChanged":false}},
-                "serverInfo":{"name":"pwsh_pool","version":"13"},"instructions":if compact_mode(){json!("Before reading, checking or editing, identify the unresolved question and which result would change your next action. Reuse current evidence. Skip redundant work, not required verification. Stop editing when acceptance holds. Use op for grouped tools. Subagents with independent work: wait job background=true wait_ms=120000, then resume via wait_id. Collect every required job before finishing. Use context_pack before broad reads. Graph guides contain excerpts, not edit snapshots. Use verification.missing to plan required checks before a long run. Budget counts all reads. For necessary review only, use focus_reason: final:gap | action | criterion. Define locked requirements before multi-step work. Use task.closeout.ready_parallel and linked run_batch for independent checks and candidate builds. Compare every strict goal and refresh task stage=finish before delivery. No publishing without permission. Only do necessary independent work during tests, then collect original job IDs. Deliver when required evidence is complete. Keep normal approvals.")}else{schema()["instructions"].clone()}}),
+                "serverInfo":{"name":"pwsh_pool","version":"14"},"instructions":if compact_mode(){json!(guide14::instructions())}else{schema()["instructions"].clone()}}),
             );
         }
         "ping" => reply(&id, json!({})),
@@ -277,7 +281,11 @@ fn request(mut msg: Value) {
             if !valid(&args, shape, shape) {
                 return reply(
                     &id,
-                    json!({"content":[{"type":"text","text":validation_error(&args, shape, shape)}],"isError":true}),
+                    background::content(
+                        json!({"ok":false,"executed":false,
+                        "diagnosis":{"code":"INVALID_ARGUMENT","next":validation_error(&args, shape, shape)}}),
+                        true,
+                    ),
                 );
             }
             if !background_wait && matches!(tool.as_str(), "job" | "collect_jobs") {
@@ -357,6 +365,11 @@ fn main() -> io::Result<()> {
     }
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--resume")) {
         resume::hook();
+        return Ok(());
+    }
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--report14")) {
+        let msg: Value = serde_json::from_reader(io::stdin().lock().take(1024 * 1024))?;
+        println!("{}", history::report(&msg));
         return Ok(());
     }
     installation::load()?;

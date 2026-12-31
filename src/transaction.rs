@@ -38,6 +38,7 @@ pub(crate) struct Stamp {
     index: u64,
     created: u64,
     modified: u64,
+    pub(crate) readonly: bool,
 }
 
 impl Stamp {
@@ -50,6 +51,7 @@ impl Stamp {
             index: join(info.nFileIndexHigh, info.nFileIndexLow),
             created: join(created.dwHighDateTime, created.dwLowDateTime),
             modified: join(modified.dwHighDateTime, modified.dwLowDateTime),
+            readonly: info.dwFileAttributes & FILE_ATTRIBUTE_READONLY != 0,
         }
     }
 }

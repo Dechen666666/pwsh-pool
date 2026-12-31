@@ -82,7 +82,7 @@ impl Budget {
     }
 }
 
-fn full(cmd: &str) -> bool {
+pub(crate) fn full(cmd: &str) -> bool {
     let cmd = cmd
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -116,7 +116,7 @@ fn full(cmd: &str) -> bool {
     ) || crate::guard::whole_runner(&cmd)
 }
 
-fn broad(a: &Value) -> u32 {
+pub(crate) fn broad(a: &Value) -> u32 {
     let mut lines = 0u64;
     let mut units = 0;
     for f in rows(&a["files"]) {

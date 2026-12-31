@@ -312,10 +312,10 @@ fn parallel<T: Sync, V: Send>(items: &[T], f: impl Fn(&T) -> V + Sync) -> Vec<V>
 }
 
 fn decode_file(f: impl Read, size: u64) -> Res<String> {
-    decode_range(f, size, false).map(|(text, _)| text)
+    decode_range(f, size, false).map(|(text, _, _)| text)
 }
 
-fn decode_range(f: impl Read, size: u64, capture: bool) -> Res<(String, Vec<u8>)> {
+fn decode_range(f: impl Read, size: u64, capture: bool) -> Res<(String, Vec<u8>, bool)> {
     let mut bytes = Vec::with_capacity(size as usize);
     f.take(size + 1).read_to_end(&mut bytes).map_err(err)?;
     if bytes.len() as u64 != size || bytes.contains(&0) {
@@ -326,12 +326,12 @@ fn decode_range(f: impl Read, size: u64, capture: bool) -> Res<(String, Vec<u8>)
         bytes.drain(..3);
     }
     let text = String::from_utf8(bytes).map_err(|_| "Invalid UTF-8")?;
-    let normalized = if text.contains('\r') {
-        text.replace("\r\n", "\n").replace('\r', "\n")
-    } else {
-        text
-    };
-    Ok((normalized, raw))
+    if !text.contains('\r') {
+        return Ok((text, raw, false));
+    }
+    let mixed = crate::editor::mixed_eol(text.as_bytes());
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    Ok((normalized, raw, mixed))
 }
 fn range(text: &str, start: usize, end: usize) -> &str {
     if start == 1 && end == usize::MAX {
@@ -449,21 +449,26 @@ impl Output {
                         return Err("Batch input limit".into());
                     }
                     total += size;
-                    let (text, raw) = ready
+                    let (text, raw, mixed) = ready
                         .remove(name)
                         .unwrap_or_else(|| decode_range(file, size, capture))?;
-                    if let Some(v) = version.as_mut() {
-                        v.record(name, raw);
-                    }
-                    cache.insert(name, (text, size));
+                    let stamp = version.as_mut().and_then(|v| v.record(name, raw));
+                    let hint = version_root
+                        .map(|_| crate::capability::read_hint(name, size, mixed, stamp));
+                    cache.insert(name, (text, size, hint));
                 }
-                let (text, size) = &cache[name];
+                let (text, size, hint) = &cache[name];
                 let slice = range(text, start, end);
                 let shown = clip(slice, self.left);
                 let cut = shown.len() < slice.len();
                 self.cut |= cut;
                 self.left -= shown.chars().count();
-                Ok(json!({"path":name,"start":start,"size":size,"text":shown,"truncated":cut}))
+                let mut row =
+                    json!({"path":name,"start":start,"size":size,"text":shown,"truncated":cut});
+                if let Some(info) = hint {
+                    row["editability"] = info.clone();
+                }
+                Ok(row)
             })();
             rows.push(row.unwrap_or_else(|e| {
                 errors += 1;
@@ -1127,7 +1132,8 @@ mod tests {
         }
         assert!(decode_file(&b"a"[..], 2).is_err());
         let b = b"\xef\xbb\xbfA\r\nB";
-        let (text, raw) = decode_range(&b[..], b.len() as u64, true).unwrap();
+        let (text, raw, mixed) = decode_range(&b[..], b.len() as u64, true).unwrap();
+        assert!(!mixed);
         assert_eq!(text, "A\nB");
         assert_eq!(raw, b);
     }

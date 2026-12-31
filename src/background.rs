@@ -134,9 +134,9 @@ pub fn control(id: &Value, method: &str, params: &Value) -> bool {
         reply(
             id,
             json!({"resultType":"complete","supportedVersions":[REV,"2025-11-25","2025-06-18","2025-03-26","2024-11-05"],
-            "_meta":{"io.modelcontextprotocol/serverInfo":{"name":"pwsh_pool","version":"13"}},
+            "_meta":{"io.modelcontextprotocol/serverInfo":{"name":"pwsh_pool","version":"14"}},
             "capabilities":{"tools":{"listChanged":false},"extensions":{(CAP):{}}},
-            "instructions":"Define locked task criteria first. Use closeout.ready_parallel with run_batch task_id, revision, ids for disjoint checks and candidate packages. Never downgrade failed goals. Start long checks once. Pending waits run in background. Check verification.missing and verification.next before waiting. Only do independent required work that leaves test inputs unchanged. Otherwise await notification. Use task stage=finish to focus on remaining acceptance gaps. Process failures first, then collect only pending_job_ids. Never infer success from background acceptance."}),
+            "instructions":crate::guide14::instructions()}),
         );
         return true;
     }

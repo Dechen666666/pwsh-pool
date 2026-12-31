@@ -214,8 +214,11 @@ pub fn hook() {
     let mut answer = json!({});
     if let Some(owner) = scope(&msg) {
         match msg["hook_event_name"].as_str() {
-            Some("PostToolUse") => {
-                let _ = record(&msg, &owner);
+            Some("PostToolUse" | "PostToolUseFailure") => {
+                if msg["hook_event_name"] == "PostToolUse" {
+                    let _ = record(&msg, &owner);
+                }
+                let _ = std::panic::catch_unwind(|| crate::history::post(&msg));
             }
             Some("Stop" | "SubagentStop") if msg["stop_hook_active"] != true => {
                 if let Some(value) = stop(&owner, 50_000) {

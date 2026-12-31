@@ -1,6 +1,7 @@
 //! Connection-local closeout feedback and broad-work checkpoints.
 #[path = "budget.rs"]
 mod budget;
+pub(crate) use budget::full;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
@@ -8,6 +9,10 @@ use std::{
     sync::{LazyLock, Mutex},
     time::{Duration, Instant},
 };
+
+pub(crate) fn broad(a: &Value) -> bool {
+    budget::broad(a) > 0
+}
 
 type Key = [u8; 32];
 fn key(s: &str) -> Key {

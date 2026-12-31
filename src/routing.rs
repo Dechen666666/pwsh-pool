@@ -427,15 +427,10 @@ fn decision(mode: &str, event: &Value) -> Result<Value, ()> {
             msg.push_str(PLAN);
         }
         if crate::compact_mode() {
-            msg = "使用 pwsh_pool 的 read、run、wait、edit、graph、plan、task、stats。前五项用 op。read_files 或 inspect_files 返回 version 且覆盖全部目标时，同连接直接 batch_edit，否则先 edit_snapshot。独立短命令用 run_batch，commands 每项带 command。wait 只查询，禁止重交，取消自己的任务用 run 的 cancel_job。".to_owned();
-            if lead {
-                msg.push_str(S_LEAD);
-                msg.push_str("需要划分多组写入时调用 plan。")
-            } else {
-                msg.push_str("只做分配文件和局部验收，不再委派。")
-            }
+            msg = crate::guide14::startup(event, lead);
+        } else {
+            msg.push_str("跨文件优先 context_pack 用图谱定位并核原文。只补读缺口，验证受影响范围。全部读取计量。收紧后优先精确行，确需复核才用 focus_reason=必要复核:缺口 | 动作 | 条件。长测前核对 verification.missing，等待时只做不修改待测输入的独立项。长测期间只做必要独立工作，否则等原任务。多项验收用 task，收尾 stage=finish 只补阻塞缺口，最终验收真跑，齐备即交付。");
         }
-        msg.push_str("跨文件优先 context_pack 用图谱定位并核原文。只补读缺口，验证受影响范围。全部读取计量。收紧后优先精确行，确需复核才用 focus_reason=必要复核:缺口 | 动作 | 条件。长测前核对 verification.missing，等待时只做不修改待测输入的独立项。长测期间只做必要独立工作，否则等原任务。多项验收用 task，收尾 stage=finish 只补阻塞缺口，最终验收真跑，齐备即交付。");
         return Ok(json!({"hookEventName":kind,"additionalContext":msg}));
     }
     if kind != "PreToolUse" {
@@ -558,11 +553,22 @@ pub(crate) fn route_event(mode: &str, event: &Value) -> Result<Value, ()> {
         return Err(());
     }
     let mut result = decision(mode, event)?;
-    if crate::compact_mode()
-        && result["permissionDecision"] == "deny"
-        && result["permissionDecisionReason"] != IDLE_REASON
-    {
-        result["permissionDecisionReason"]=json!("PWSH_POOL_ROUTE: 未执行。读搜用 read，命令用 run，改源码用 edit 的 batch_edit，同连接无目标 version 时先 edit_snapshot。权限或工具不可用时停止。");
+    if result["permissionDecision"] == "deny" {
+        let tool = event["tool_name"].as_str().unwrap_or("");
+        if crate::compact_mode() && result["permissionDecisionReason"] != IDLE_REASON {
+            result["permissionDecisionReason"] = json!(crate::guide14::route_reason(tool));
+        }
+        let code = if result["permissionDecisionReason"] == IDLE_REASON {
+            "IDLE_WAIT"
+        } else {
+            "ROUTE_REQUIRED"
+        };
+        let _ = std::panic::catch_unwind(|| crate::history::denied(event, code));
+    } else if crate::compact_mode() && event["hook_event_name"] == "PreToolUse" {
+        if let Some(hint) = crate::guide14::before(event) {
+            result["hookEventName"] = json!("PreToolUse");
+            result["additionalContext"] = json!(hint);
+        }
     }
     let output = if result.get("hookEventName").is_some() {
         json!({"hookSpecificOutput":result})

@@ -12,8 +12,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
-const LIMIT: usize = 512 * 1024;
-const BATCH: usize = 4 * 1024 * 1024;
+pub(crate) const LIMIT: usize = 512 * 1024;
+pub(crate) const BATCH: usize = 4 * 1024 * 1024;
 const TTL: Duration = Duration::from_secs(900);
 const BOM: &[u8] = b"\xef\xbb\xbf";
 type Before = BTreeMap<String, Option<Vec<u8>>>;
@@ -115,8 +115,9 @@ impl ReadVersion {
         })
     }
 
-    pub(crate) fn record(&mut self, name: &str, raw: Vec<u8>) {
+    pub(crate) fn record(&mut self, name: &str, raw: Vec<u8>) -> Option<transaction::Stamp> {
         self.before.insert(name.to_owned(), Some(raw));
+        self.stamps.get(name).copied().flatten()
     }
 
     pub(crate) fn attach(self, body: &mut Value) {
@@ -235,7 +236,16 @@ fn fields(v: &Value, names: &[&str]) -> Res<()> {
     }
 }
 
-fn decode(data: Option<&[u8]>) -> Res<Cow<'_, str>> {
+pub(crate) fn mixed_eol(bytes: &[u8]) -> bool {
+    bytes.contains(&b'\r')
+        && bytes.iter().enumerate().any(|(i, c)| match *c {
+            b'\r' => bytes.get(i + 1) != Some(&b'\n'),
+            b'\n' => i == 0 || bytes[i - 1] != b'\r',
+            _ => false,
+        })
+}
+
+pub(crate) fn decode(data: Option<&[u8]>) -> Res<Cow<'_, str>> {
     let bytes = data.unwrap_or_default();
     if bytes.contains(&0) || bytes.len() > LIMIT {
         return Err("binary file or size limit".into());
@@ -308,7 +318,16 @@ fn snapshot(root: &Path, files: &Value) -> Res<Value> {
             return Err("select smaller start/end slices; snapshot limit 48000 chars".into());
         }
         budget -= used;
-        rows.push(json!({"path":name,"exists":data.is_some(),"start":start,"text":chunk}));
+        let code = match data {
+            None => "NEW_FILE",
+            Some(_) if stamps[name].is_some_and(|s| s.readonly) => "READ_ONLY",
+            Some(bytes) if mixed_eol(bytes) => "MIXED_EOL",
+            Some(_) => "READY",
+        };
+        rows.push(
+            json!({"path":name,"exists":data.is_some(),"start":start,"text":chunk,
+            "editability":crate::capability::hint(code)}),
+        );
     }
     let version = Uuid::new_v4().simple().to_string();
     let snap = Arc::new(Snapshot {
@@ -398,13 +417,7 @@ fn prepare(
         if before[offset + first.len_utf8()..].contains(old) {
             return Err(unique());
         }
-        if before.contains('\r')
-            || crlf
-                && bytes
-                    .iter()
-                    .enumerate()
-                    .any(|(i, c)| *c == b'\n' && (i == 0 || bytes[i - 1] != b'\r'))
-        {
+        if mixed_eol(bytes) {
             return Err("mixed or unsupported line endings".into());
         }
         let mut out = String::with_capacity(before.len() - old.len() + new.len());

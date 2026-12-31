@@ -12,7 +12,7 @@ pub fn base(name: &str, a: &Value) -> Reply {
     crate::call(name, a)
 }
 
-fn validate(name: &str, a: &Value) -> Result<(), String> {
+pub(crate) fn validate(name: &str, a: &Value) -> Result<(), String> {
     let spec = crate::schema()["tools"]
         .as_array()
         .unwrap()
@@ -162,7 +162,7 @@ fn check_memory_cwd(name: &str, a: &Value) -> Result<(), String> {
 }
 
 // Reject the entire request before starting a sibling command or committing edits.
-fn check_idle(name: &str, a: &Value) -> Result<(), String> {
+pub(crate) fn check_idle(name: &str, a: &Value) -> Result<(), String> {
     let items = match name {
         "run_short" | "start_long" | "edit_and_check" => std::slice::from_ref(a),
         "run_batch" => a["commands"].as_array().map_or(&[][..], Vec::as_slice),
@@ -196,6 +196,8 @@ fn dispatch(name: &str, a: &Value) -> Reply {
     check_idle(name, a)?;
     check_memory_cwd(name, a)?;
     match name {
+        "preflight" => crate::capability::check(a),
+        "check_call" => Ok(crate::guide14::check(a)),
         "run_batch" => batch::run(a),
         "cancel_job" => {
             let request = json!({"job_id":a["job_id"],"action":"cancel"});
@@ -241,6 +243,10 @@ pub fn execute(name: &str, a: &Value) -> (Value, bool) {
             b
         }
     };
+    if name == "check_call" && b["ok"] == true {
+        metrics::record(name, start, "completed", &b, false);
+        return (b, false);
+    }
     // Advisory diagnostics must never discard a successful edit receipt.
     let info = std::panic::catch_unwind(|| {
         let result = recovery::classify(name, &b);
@@ -288,6 +294,9 @@ pub fn execute(name: &str, a: &Value) -> (Value, bool) {
         }
     }
     crate::progress::observe(name, a, &mut b);
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        crate::advice::annotate(name, a, &mut b);
+    }));
     metrics::record(name, start, status, &b, false);
     (b, failed)
 }

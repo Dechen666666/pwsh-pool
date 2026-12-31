@@ -41,6 +41,19 @@ pub(super) fn run(a: &Value) -> Reply {
     if let Some(stop) = crate::finish::before("run_batch", a) {
         return Ok(stop);
     }
+    let mut reservation = if ["task_id", "revision", "ids"]
+        .iter()
+        .any(|k| a.get(*k).is_some())
+    {
+        if a["ids"].as_array().map(Vec::len) != Some(requests.len()) {
+            return Err("Supply task_id, revision and a matching ID per command".into());
+        }
+        Some(crate::ledger::run(
+            &json!({"cwd":a["cwd"],"task_id":a["task_id"],"revision":a["revision"],"ids":a["ids"],"action":"begin"}),
+        )?)
+    } else {
+        None
+    };
     let token = metrics::capture();
     let results = thread::scope(|scope| {
         let workers: Vec<_> = requests
@@ -65,7 +78,23 @@ pub(super) fn run(a: &Value) -> Reply {
             })
             .collect()
     });
-    Ok(summarize(results))
+    let mut out = summarize(results);
+    if let Some(r) = reservation.take() {
+        if let Some(items) = out["results"].as_array_mut() {
+            for (i, item) in items.iter_mut().enumerate() {
+                if let Some(t) = r["tickets"]
+                    .as_array()
+                    .and_then(|v| v.iter().find(|t| t["id"] == a["ids"][i]))
+                {
+                    crate::flow::link(t, item);
+                }
+            }
+        }
+        out["revision"] = r["revision"].clone();
+        out["closeout"] = r["closeout"].clone();
+        out["next"]=json!("Use original job IDs. Record each outcome on this connection with the current revision. Invalidate a failed or abandoned claim only after checking its effects.");
+    }
+    Ok(out)
 }
 
 fn summarize(mut results: Vec<Value>) -> Value {

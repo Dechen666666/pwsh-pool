@@ -18,12 +18,12 @@ const GROUPS: &[(&str, &[&str], &str)] = &[
     (
         "run",
         &["run_short", "start_long", "run_batch", "cancel_job"],
-        "Absolute cwd. Short timeout_ms 100..10000 or long timeout_s. Review verification.missing before launching a long check. Use focused tests. For required full or final checks specify focus_reason as gap | action | pass criterion. run_batch runs 1..4 independent commands concurrently in one cwd, returning ordered results. Resume job_id via wait. cancel_job takes only your own job_id.",
+        "Absolute cwd. Short timeout_ms 100..10000 or long timeout_s. Review verification.missing before launching a long check. Use focused tests. For required full or final checks specify focus_reason as gap | action | pass criterion. run_batch runs 1..4 independent commands concurrently in one cwd, returning ordered results. With task_id, revision and ids in command order, run_batch reserves independent criteria before launch. Use for tests and isolated candidate builds. Resume job_id via wait. cancel_job takes only your own job_id.",
     ),
     (
         "wait",
         &["job", "collect_jobs", "wait_for"],
-        "job takes job_id, collect_jobs takes job_ids. Read verification.next for independent work or await the same job. wait_for takes job_id, cwd + file, log or pid. Claude: pending waits go to background. Do only necessary independent work or await completion. Collect only pending_job_ids after first completion. Skip duplicate waits. Read-only.",
+        "job takes job_id, collect_jobs takes job_ids. Read verification.next for independent work or await the same job. wait_for takes job_id, cwd + file, log or pid. Claude backgrounds pending waits. Codex: background=true returns wait_id, retrieve via job. Background waits >=120000 ms auto-renew up to 30 min unless auto_renew=false. Do only necessary independent work or await completion. Collect only pending_job_ids after first completion. Skip duplicate waits. Read-only.",
     ),
     (
         "edit",
@@ -43,7 +43,7 @@ const GROUPS: &[(&str, &[&str], &str)] = &[
     (
         "task",
         &["task_state"],
-        "Multi-step acceptance: same cwd + task_id. action=define revision=0 requirements=[{id,title,verify}]. record using current revision, id, status (implemented/passed/failed/blocked), short non-sensitive evidence, paths. get to refresh, invalidate on changes. stage=finish for closeout. Only address gaps, deliver when verified.",
+        "Multi-step acceptance: same cwd + task_id. action=define revision=0 locks requirements [{id,title,verify,depends_on?,resources?,expect?,inputs?,artifact?}]. Split functional and strict goals. expect is an exact stdout line. For expect, inputs or a candidate artifact use run_batch with task_id, revision, ids. Include all build inputs. See closeout.ready_parallel. record using current revision, id, status (implemented/passed/failed/blocked), short non-sensitive evidence, paths. get to refresh, invalidate on changes. stage=finish for closeout. Only address gaps, deliver when verified.",
     ),
     (
         "stats",

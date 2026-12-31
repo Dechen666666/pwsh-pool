@@ -38,6 +38,8 @@ pub fn extend(tools: &mut Vec<Value>) {
         "inputSchema":{"type":"object","additionalProperties":false,"required":["cwd","commands"],
             "properties":{
                 "cwd":{"type":"string","minLength":3},
+                "task_id":{"type":"string"},"revision":{"type":"integer","minimum":1},
+                "ids":{"type":"array","items":{"type":"string"},"maxItems":4,"minItems":1},
                 "commands":{"type":"array","minItems":1,"maxItems":4,"items":item}
             }}
     }));
@@ -103,6 +105,8 @@ pub fn extend(tools: &mut Vec<Value>) {
             "parallel_batch"=>p["items"]["items"]["properties"]["args"]["properties"]["compact"]=json!({"type":"boolean"}),
             "collect_jobs" | "job" => {
                 p["wait_ms"]["minimum"]=json!(0);
+                p["background"]=json!({"type":"boolean","description":"Opt into a background ticket on Codex for job/collect_jobs."});
+                p["auto_renew"]=json!({"type":"boolean","description":"Renew background watch up to 30 min. Defaults on for wait_ms >=120000. Does not extend original command timeout."});
                 p["wait_ms"]["maximum"]=json!(600000);
                 if name=="job" {
                     p["action"]["enum"]=json!(["status","cancel","log"]);
@@ -612,7 +616,12 @@ const EXTENSIONS: &str = r##"[
             "properties": {
               "id": {"type": "string"},
               "title": {"type": "string"},
-              "verify": {"type": "string"}
+              "verify": {"type": "string"},
+              "depends_on":{"type":"array","maxItems":16,"items":{"type":"string"}},
+              "resources":{"type":"array","maxItems":16,"items":{"type":"string"}},
+              "inputs":{"type":"array","maxItems":16,"items":{"type":"string"}},
+              "artifact":{"type":"string"},
+              "expect":{"type":"string"}
             },
             "required": [
               "id",

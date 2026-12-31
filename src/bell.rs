@@ -92,7 +92,28 @@ pub fn notify() -> Option<String> {
     if msg["hook_event_name"] != "PostToolUse" || msg["tool_name"] != "mcp__pwsh_pool__wait" {
         return None;
     }
+    // Some Claude worker transports join async hooks before yielding the
+    // tool result. The scoped Stop handler already tracks these tickets.
+    if msg["agent_id"].is_string() || msg["tool_input"]["background"] == true {
+        return None;
+    }
     let id = ticket(&msg["tool_response"], 0)?;
     let bell = Bell::new(&id, false)?;
     (bell.wait() && bell.claim()).then_some(id)
+}
+
+pub fn wait_any(bells: &[&Bell], timeout: u32) -> bool {
+    use windows_sys::Win32::System::Threading::WaitForMultipleObjects;
+    let handles: Vec<_> = bells
+        .iter()
+        .take(64)
+        .map(|b| b.ready.as_raw_handle())
+        .collect();
+    if handles.is_empty() {
+        return false;
+    }
+    // SAFETY: handle owners remain borrowed until the bounded wait returns.
+    let result =
+        unsafe { WaitForMultipleObjects(handles.len() as u32, handles.as_ptr(), 0, timeout) };
+    result.wrapping_sub(WAIT_OBJECT_0) < handles.len() as u32
 }

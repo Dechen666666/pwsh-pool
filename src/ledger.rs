@@ -5,8 +5,9 @@ use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::HashMap,
     fs::{self, OpenOptions},
-    io::ErrorKind,
+    io::{ErrorKind, Read},
     os::windows::{
         fs::{MetadataExt, OpenOptionsExt},
         io::AsRawHandle,
@@ -183,7 +184,7 @@ pub(crate) fn relative(name: &str) -> Res<String> {
         .and_then(|s| s.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
-    if !"py ts tsx js jsx mjs c cpp h hpp rs gd godot gdshader tscn tres kt java md cs go css html ps1 zip exe pck apk msi aab tar gz wasm"
+    if !"py ts tsx js jsx mjs c cpp h hpp rs gd godot gdshader tscn tres kt java md cs go css html ps1 zip exe pck apk msi aab tar gz wasm png jpg jpeg webp bmp pdf svg csv sldasm sldprt slddrw step stp"
         .split_ascii_whitespace()
         .any(|ext| ext == extension)
     {
@@ -193,13 +194,33 @@ pub(crate) fn relative(name: &str) -> Res<String> {
 }
 
 pub(crate) fn fingerprint(root: &Path, name: &str) -> Res<String> {
+    stamp(root, name, true)
+}
+
+// Only explicitly declared stage inputs and outputs are content-hashed. The
+// general handoff channel (paths) stays metadata-only. Never persist file data.
+fn stamp(root: &Path, name: &str, strong: bool) -> Res<String> {
     let path = root.join(relative(name)?);
+    if strong
+        && path.components().any(|part| {
+            matches!(part, Component::Normal(s) if s.to_str().is_none_or(|n| {
+                crate::files::excluded(n, true) || crate::files::invalid(n)
+            }))
+        })
+    {
+        return Err(FILE_ERROR.into());
+    }
     for dir in path.ancestors().skip(1).take_while(|dir| *dir != root) {
         check_dir(dir)?;
     }
-    // Metadata access only. Query identity, timestamp and size on the same open handle.
-    let handle = OpenOptions::new()
-        .access_mode(0)
+    let mut options = OpenOptions::new();
+    if strong {
+        // FILE_SHARE_READ excludes concurrent writers and replacement while hashing.
+        options.read(true).share_mode(1);
+    } else {
+        options.access_mode(0);
+    }
+    let mut handle = options
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(&path)
         .map_err(|_| FILE_ERROR)?;
@@ -219,10 +240,29 @@ pub(crate) fn fingerprint(root: &Path, name: &str) -> Res<String> {
     let time = info.ftLastWriteTime;
     let nanos =
         (i128::from(pair(time.dwHighDateTime, time.dwLowDateTime)) - 116444736000000000) * 100;
-    Ok(format!(
-        "{:x}",
-        Sha256::digest(format!("{size}:{nanos}:{index}"))
-    ))
+    let metadata = format!("{size}:{nanos}:{index}");
+    if !strong {
+        return Ok(format!("{:x}", Sha256::digest(metadata)));
+    }
+    if info.nNumberOfLinks != 1 {
+        return Err(FILE_ERROR.into());
+    }
+    let mut hash = Sha256::new();
+    hash.update(metadata);
+    let mut buffer = vec![0; 128 * 1024];
+    let mut count = 0;
+    loop {
+        let n = handle.read(&mut buffer).map_err(|_| FILE_ERROR)?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buffer[..n]);
+        count += n as u64;
+    }
+    if count != size {
+        return Err(FILE_ERROR.into());
+    }
+    Ok(format!("v13:{:x}", hash.finalize()))
 }
 
 fn bindings(root: &Path, a: &Value) -> Res<Value> {
@@ -234,28 +274,57 @@ fn bindings(root: &Path, a: &Value) -> Res<Value> {
             .ok_or("At most 16 evidence paths")?
         {
             let name = relative(p.as_str().ok_or("Expected a relative path")?)?;
-            let hash = fingerprint(root, &name)?;
+            let hash = stamp(root, &name, false)?;
             result[name] = json!(hash);
         }
     }
     Ok(result)
 }
 
-fn changed(root: &Path, row: &Value) -> bool {
+type Stamps = HashMap<(String, bool), Res<String>>;
+
+fn changed(root: &Path, row: &Value, cache: &mut Stamps) -> bool {
+    // A legacy metadata-only result must not be upgraded to a verified stage.
+    if row["status"] == "passed" || row["lease"].is_string() {
+        let paths = row["inputs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .chain(
+                row["artifact"]
+                    .as_str()
+                    .filter(|_| row["status"] == "passed"),
+            );
+        for p in paths {
+            if !row["bindings"][p]
+                .as_str()
+                .is_some_and(|hash| hash.starts_with("v13:"))
+            {
+                return true;
+            }
+        }
+    }
     match row.get("bindings") {
         None => false,
         Some(Value::Object(items)) => items.iter().any(|(name, hash)| {
-            !matches!(fingerprint(root, name), Ok(current) if hash.as_str() == Some(current.as_str()))
+            let strong = hash.as_str().is_some_and(|s| s.starts_with("v13:"));
+            let stamp = cache
+                .entry((name.clone(), strong))
+                .or_insert_with(|| stamp(root, name, strong));
+            !matches!(stamp, Ok(current) if hash.as_str() == Some(current.as_str()))
         }),
         Some(_) => true,
     }
 }
 
 fn refresh(root: &Path, state: &mut Value) -> Res<Vec<Value>> {
+    // Deduplicate shared stage inputs within this refresh only.
+    let mut stamps = Stamps::new();
     let mut stale = Vec::new();
     if let Some(rows) = state.get_mut("requirements") {
         for row in rows.as_array_mut().ok_or(DB_ERROR)? {
-            if changed(root, row) {
+            if changed(root, row, &mut stamps) {
                 stale.push(row["id"].clone());
                 acceptance::invalidate(row);
             }
@@ -267,7 +336,7 @@ fn refresh(root: &Path, state: &mut Value) -> Res<Vec<Value>> {
     state["shared_evidence"]
         .as_array_mut()
         .ok_or(DB_ERROR)?
-        .retain(|item| !changed(root, item));
+        .retain(|item| !changed(root, item, &mut stamps));
     crate::flow::cascade(state, &mut stale);
     Ok(stale)
 }
@@ -453,7 +522,7 @@ fn report(action: &str, stage: &str, revision: i64, state: Value, stale: Vec<Val
     result["revision"] = json!(revision);
     result["stale_ids"] = json!(stale);
     result["evidence_basis"] = json!(
-        "Reported by caller. Bound paths use file metadata. Invalidate after environment changes."
+        "Declared inputs/artifacts use file metadata and SHA-256. Other paths use metadata only. Invalidate on environment or undeclared dependency changes."
     );
     crate::flow::report(&state, &mut result, action);
     if action == "get" {
@@ -539,7 +608,15 @@ fn transact(
         .map_err(db_err)?;
         revision = tx.last_insert_rowid();
     }
-    let result = report(action, stage, revision, state, stale)?;
+    let mut result = report(action, stage, revision, state, stale)?;
+    // Private tickets are consumed by run_batch and never enter the stored state.
+    if action == "begin" {
+        if let Some(tickets) = result["tickets"].as_array_mut() {
+            for ticket in tickets {
+                ticket["root"] = json!(root);
+            }
+        }
+    }
     tx.commit().map_err(db_err)?;
     Ok(result)
 }

@@ -48,7 +48,10 @@ pub fn signals(s: &str) -> Value {
         "next":if escaped>0 {"有逃走记录。核对对应关卡收服目标，回家和流程完成不能代替严格验收。"}else{"仅为可见日志线索，核对必验目标和退出状态。"}})
 }
 
-pub fn observe(name: &str, b: &mut Value) {
+#[path = "diagnose.rs"]
+mod diagnose;
+
+pub fn observe(name: &str, args: &Value, b: &mut Value) {
     if !matches!(
         name,
         "job" | "collect_jobs" | "run_batch" | "run_short" | "start_long"
@@ -56,6 +59,7 @@ pub fn observe(name: &str, b: &mut Value) {
     {
         return;
     }
+    diagnose::observe(name, args, b);
     let items = match name {
         "collect_jobs" => b["jobs"].as_array(),
         "run_batch" => b["results"].as_array(),
@@ -121,13 +125,13 @@ mod tests {
     #[test]
     fn events_do_not_mask_failed_goals() {
         let mut b = json!({"job_id":"demo","stdout":"VOYAGE_RUN tuolong 75 escaped \nVOYAGE_RUN 通过 1 段，回到家","running":true});
-        observe("job", &mut b);
+        observe("job", &Value::Null, &mut b);
         assert_eq!(b["progress"]["events"][0]["diagnosis"]["escape_lines"], 1);
-        observe("job", &mut b);
+        observe("job", &Value::Null, &mut b);
         assert_eq!(b["progress"]["changed"], false);
         b["exit_code"] = json!(9);
         b["running"] = json!(false);
-        observe("job", &mut b);
+        observe("job", &Value::Null, &mut b);
         assert_eq!(b["progress"]["events"][0]["phase"], "failed");
     }
 }

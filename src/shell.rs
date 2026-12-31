@@ -730,7 +730,7 @@ fn request(tool: &str, args: &Value, begin: Instant) -> Reply {
                 .saturating_sub(begin.elapsed()),
         )
     };
-    jobs::submit(shell, cwd, command, Duration::from_secs(hard), wait)
+    jobs::submit(shell, cwd, command, Duration::from_secs(hard), wait, args)
 }
 
 pub fn dispatch(tool: &str, args: &Value) -> Reply {

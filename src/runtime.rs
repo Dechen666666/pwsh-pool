@@ -287,7 +287,7 @@ pub fn execute(name: &str, a: &Value) -> (Value, bool) {
             b["finish"]["action"] = json!("review_evidence");
         }
     }
-    crate::progress::observe(name, &mut b);
+    crate::progress::observe(name, a, &mut b);
     metrics::record(name, start, status, &b, false);
     (b, failed)
 }

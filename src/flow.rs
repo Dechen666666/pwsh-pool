@@ -3,8 +3,8 @@ use crate::ledger::{fingerprint, relative};
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet},
-    path::Path,
-    sync::{LazyLock, Mutex},
+    path::{Path, PathBuf},
+    sync::{Arc, LazyLock, Mutex, OnceLock},
 };
 type Res<T> = Result<T, String>;
 fn rows(v: &Value) -> &[Value] {
@@ -34,7 +34,9 @@ pub fn definition(r: &Value, n: &mut Value) -> Res<()> {
                     return Err("Duplicate entry".into());
                 }
                 if k == "inputs" {
-                    relative(raw)?;
+                    if relative(raw)? != raw.replace('\\', "/") {
+                        return Err("Expected a file path".into());
+                    }
                 }
             }
             n[k] = v.clone();
@@ -60,16 +62,46 @@ pub fn definition(r: &Value, n: &mut Value) -> Res<()> {
 
 fn artifact(path: &str) -> Res<()> {
     relative(path)?;
-    if !matches!(
-        path.rsplit('.').next(),
-        Some("zip" | "exe" | "pck" | "apk" | "msi" | "aab" | "tar" | "gz" | "wasm")
-    ) {
-        return Err("Expected a package path".into());
+    let ext = path.rsplit('.').next().unwrap_or_default().to_lowercase();
+    if !package(path)
+        && !"png jpg jpeg webp bmp pdf svg csv sldasm sldprt slddrw step stp"
+            .split_ascii_whitespace()
+            .any(|e| e == ext)
+    {
+        return Err("Expected a package or stage artifact path".into());
     }
     Ok(())
 }
 
+fn package(path: &str) -> bool {
+    let ext = path.rsplit('.').next().unwrap_or_default().to_lowercase();
+    "zip exe pck apk msi aab tar gz wasm"
+        .split_ascii_whitespace()
+        .any(|e| e == ext)
+}
+
+fn canonical(s: &str) -> String {
+    s.replace('\\', "/").to_lowercase()
+}
+
 pub fn validate(all: &[Value]) -> Res<()> {
+    let mut writers = HashMap::new();
+    for r in all {
+        if let Some(path) = r["artifact"].as_str() {
+            if writers.insert(canonical(path), &r["id"]).is_some() {
+                return Err("Only one producer per artifact".into());
+            }
+        }
+    }
+    for r in all {
+        for p in labels(r, "inputs") {
+            if let Some(id) = writers.get(&canonical(p)) {
+                if !labels(r, "depends_on").any(|dep| **id == dep) {
+                    return Err("Declare depends_on for the input artifact producer".into());
+                }
+            }
+        }
+    }
     let mut done = HashSet::new();
     for _ in 0..all.len() {
         for r in all {
@@ -108,7 +140,7 @@ pub fn cascade(state: &mut Value, stale: &mut Vec<Value>) {
 fn resources(r: &Value) -> HashSet<String> {
     labels(r, "resources")
         .chain(r["artifact"].as_str())
-        .map(|s| s.replace('\\', "/").to_lowercase())
+        .map(canonical)
         .collect()
 }
 fn locate<'a>(all: &'a [Value], id: &Value) -> Res<&'a Value> {
@@ -169,14 +201,59 @@ pub fn begin(root: &Path, state: &mut Value, a: &Value) -> Res<()> {
     Ok(())
 }
 
+#[derive(Clone)]
 enum Evidence {
     Job(String),
     Complete(bool),
 }
-static PROOFS: LazyLock<Mutex<HashMap<String, Evidence>>> = LazyLock::new(Default::default);
+struct Candidate {
+    root: PathBuf,
+    path: String,
+    stamp: OnceLock<Option<String>>,
+}
+impl Candidate {
+    fn seal(&self) -> &Option<String> {
+        self.stamp
+            .get_or_init(|| fingerprint(&self.root, &self.path).ok())
+    }
+
+    fn intact(&self) -> bool {
+        self.seal()
+            .as_ref()
+            .is_some_and(|sealed| fingerprint(&self.root, &self.path).as_ref() == Ok(sealed))
+    }
+}
+
+#[derive(Clone)]
+struct Proof {
+    result: Evidence,
+    candidate: Option<Arc<Candidate>>,
+}
+static PROOFS: LazyLock<Mutex<HashMap<String, Proof>>> = LazyLock::new(Default::default);
+
+// The job worker seals an asynchronous candidate before notifying consumers.
+// Never hold the proof mutex while reading a file or calling back into jobs.
+pub(crate) fn completed(id: &str) {
+    let candidate = {
+        let proofs = PROOFS.lock().unwrap_or_else(|e| e.into_inner());
+        proofs.values().find_map(|p| match &p.result {
+            Evidence::Job(job) if job == id => p.candidate.clone(),
+            _ => None,
+        })
+    };
+    if let Some(c) = candidate {
+        c.seal();
+    }
+}
+
 fn matches(r: &Value, expect: &Value) -> bool {
     crate::guard::successful(r)
         && r["recovered"] != true
+        && r["verified"] != false
+        && !matches!(
+            r["status"].as_str(),
+            Some("failed" | "partial" | "blocked" | "unknown")
+        )
         && expect.as_str().is_none_or(|wanted| {
             r["stdout"]
                 .as_str()
@@ -201,20 +278,63 @@ pub fn link(ticket: &Value, result: &mut Value) {
         result["binding_error"] = json!("Proof table full. Verify effects.");
         return;
     }
-    proofs.insert(key.into(), evidence);
+    let candidate = ticket["artifact"].as_str().map(|path| {
+        Arc::new(Candidate {
+            root: PathBuf::from(ticket["root"].as_str().unwrap_or_default()),
+            path: path.into(),
+            stamp: OnceLock::new(),
+        })
+    });
+    proofs.insert(
+        key.into(),
+        Proof {
+            result: evidence,
+            candidate: candidate.clone(),
+        },
+    );
+    drop(proofs);
+    if let Some(c) = candidate {
+        // A job can already have finished while run_batch joined sibling calls.
+        if jobs.is_none_or(|id| {
+            crate::call("job", &json!({"job_id":id,"wait_ms":0}))
+                .is_ok_and(|b| b["running"] == false)
+        }) {
+            c.seal();
+        }
+    }
     result["requirement_id"] = ticket["id"].clone();
 }
 
-fn proven(r: &Value) -> bool {
+fn proven(r: &Value, bound: Option<&mut Value>) -> bool {
     let Some(key) = r["lease"].as_str() else {
         return false;
     };
-    let proofs = PROOFS.lock().unwrap_or_else(|e| e.into_inner());
-    match proofs.get(key) {
-        Some(Evidence::Complete(ok)) => *ok,
-        Some(Evidence::Job(id)) => crate::call("job", &json!({"job_id":id,"wait_ms":0}))
+    let proof = PROOFS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(key)
+        .cloned();
+    let Some(proof) = proof else {
+        return false;
+    };
+    let clean = match proof.result {
+        Evidence::Complete(ok) => ok,
+        Evidence::Job(id) => crate::call("job", &json!({"job_id":id,"wait_ms":0}))
             .is_ok_and(|b| matches(&b, &r["expect"])),
-        None => false,
+    };
+    if !clean {
+        return false;
+    }
+    if let Some(candidate) = proof.candidate {
+        if !candidate.intact() {
+            return false;
+        }
+        if let Some(bound) = bound {
+            bound[candidate.path.as_str()] = json!(candidate.seal());
+        }
+        true
+    } else {
+        !r["artifact"].is_string()
     }
 }
 
@@ -234,7 +354,7 @@ pub fn record(root: &Path, state: &Value, a: &Value, bound: &mut Value) -> Res<(
         || r["expect"].is_string()
         || r["artifact"].is_string()
         || !rows(&r["inputs"]).is_empty())
-        && !proven(r)
+        && !proven(r, Some(bound))
     {
         return Err("Missing clean result for the locked run or expected exact output line. Inspect original job and inputs.".into());
     }
@@ -247,8 +367,7 @@ pub fn record(root: &Path, state: &Value, a: &Value, bound: &mut Value) -> Res<(
         }
     }
     if let Some(path) = r["artifact"].as_str() {
-        let current = fingerprint(root, path)?;
-        if r["previous"] == current
+        if r["previous"] == bound[path]
             || std::fs::metadata(root.join(path))
                 .map_err(|_| "Missing artifact")?
                 .len()
@@ -256,9 +375,14 @@ pub fn record(root: &Path, state: &Value, a: &Value, bound: &mut Value) -> Res<(
         {
             return Err("Missing, empty or unchanged candidate package".into());
         }
-        bound[path] = json!(current);
     }
     Ok(())
+}
+
+fn strong(r: &Value, path: &str) -> bool {
+    r["bindings"][path]
+        .as_str()
+        .is_some_and(|hash| hash.starts_with("v13:"))
 }
 
 pub fn report(state: &Value, out: &mut Value, action: &str) {
@@ -274,21 +398,33 @@ pub fn report(state: &Value, out: &mut Value, action: &str) {
     let mut waiting = vec![];
     let mut next = vec![];
     let mut packages = vec![];
+    let mut checks = vec![];
+    let mut artifacts = vec![];
+    let mut missing = vec![];
     for r in all {
         if r["lease"].is_string() {
             running.push(r["id"].clone());
-            if action == "get" && proven(r) {
+            if action == "get" && proven(r, None) {
                 results.push(r["id"].clone());
             }
             busy.extend(resources(r));
         }
         if r["status"] == "passed" {
             done.push(r["id"].clone());
-            if r["artifact"].is_string() {
-                packages.push(r["artifact"].clone())
+            if !rows(&r["inputs"]).is_empty() && labels(r, "inputs").all(|p| strong(r, p)) {
+                checks.push(r["id"].clone());
+                if let Some(path) = r["artifact"].as_str().filter(|p| strong(r, p)) {
+                    artifacts.push(json!({"id":r["id"], "path":path}));
+                    if package(path) {
+                        packages.push(r["artifact"].clone());
+                    }
+                }
             }
-        } else if r["status"] == "failed" || r["status"] == "blocked" {
-            failed.push(r["id"].clone());
+        } else {
+            missing.push(r["id"].clone());
+            if r["status"] == "failed" || r["status"] == "blocked" {
+                failed.push(r["id"].clone());
+            }
         }
     }
     for r in all {
@@ -307,11 +443,14 @@ pub fn report(state: &Value, out: &mut Value, action: &str) {
     }
     out["closeout"] = json!({"locked":true,"accepted":done,"failed_or_blocked":failed,"claimed":running,"clean_results_to_review":results,"ready_parallel":next,"deferred":waiting,"candidate_packages":packages,
         "criteria_met":out["ready"],"next":if out["ready"]==true{"核对必验、候选包版本与授权后收尾。"}else if !failed.is_empty(){"优先诊断失败。不能降低原验收标准或将候选包标为终验通过。"}else if !next.is_empty(){"按资源和依赖选择必要的独立项。预打包仅生成候选。"}else{"收取原任务，不重复运行。"}});
+    out["closeout"]["reusable_checks"] = json!(checks);
+    out["closeout"]["reusable_artifacts"] = json!(artifacts);
+    out["closeout"]["missing_required"] = json!(missing);
     if action == "begin" {
         out["tickets"] = Value::Array(
             all.iter()
                 .filter(|r| r["lease"].is_string())
-                .map(|r| json!({"id":r["id"],"lease":r["lease"],"expect":r["expect"]}))
+                .map(|r| json!({"id":r["id"],"lease":r["lease"],"expect":r["expect"],"artifact":r["artifact"]}))
                 .collect(),
         );
     }
@@ -343,7 +482,35 @@ mod tests {
         assert!(!matches(&result, &json!("captured")));
         result["stdout"] = json!("captured\nhome\n");
         assert!(matches(&result, &json!("captured")));
-        result["truncated"] = json!(true);
+        for key in [
+            "truncated",
+            "upstream_truncated",
+            "timed_out",
+            "cancelled",
+            "recovered",
+            "skipped",
+        ] {
+            let mut invalid = result.clone();
+            invalid[key] = json!(true);
+            assert!(!matches(&invalid, &json!("captured")), "{key}");
+        }
+        result["exit_code"] = json!(1);
         assert!(!matches(&result, &json!("captured")));
+    }
+
+    #[test]
+    fn one_producer_and_no_implicit_dependencies() {
+        let mut all = json!([
+            {"id":"crop","inputs":["photo.jpg"],"artifact":"step.png"},
+            {"id":"page","inputs":["STEP.png"],"artifact":"page.pdf"}
+        ]);
+        assert!(validate(rows(&all)).is_err());
+        all[1]["depends_on"] = json!(["crop"]);
+        assert!(validate(rows(&all)).is_ok());
+        all[1]["artifact"] = json!("STEP.png");
+        assert!(validate(rows(&all)).is_err());
+        assert!(artifact("step.png").is_ok());
+        assert!(artifact("part.SLDPRT").is_ok());
+        assert!(artifact("instructions.rs").is_err());
     }
 }

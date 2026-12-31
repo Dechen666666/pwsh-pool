@@ -38,6 +38,7 @@ mod policy;
 mod progress;
 mod receipts;
 mod recovery;
+mod resume;
 mod routing;
 mod runtime;
 mod schedule;
@@ -214,7 +215,7 @@ fn request(mut msg: Value) {
             reply(
                 &id,
                 json!({"protocolVersion":v,"capabilities":{"tools":{"listChanged":false}},
-                "serverInfo":{"name":"pwsh_pool","version":env!("CARGO_PKG_VERSION")},"instructions":if compact_mode(){json!("Use op for grouped tools. Use context_pack before broad reads. Graph guides contain excerpts, not edit snapshots. Use verification.missing to plan required checks before a long run. Budget counts all reads. For necessary review only, use focus_reason: final:gap | action | criterion. Define locked requirements before multi-step work. Use task.closeout.ready_parallel and linked run_batch for independent checks and candidate builds. Compare every strict goal and refresh task stage=finish before delivery. No publishing without permission. Only do necessary independent work during tests, then collect original job IDs. Deliver when required evidence is complete. Keep normal approvals.")}else{schema()["instructions"].clone()}}),
+                "serverInfo":{"name":"pwsh_pool","version":"13"},"instructions":if compact_mode(){json!("Before reading, checking or editing, identify the unresolved question and which result would change your next action. Reuse current evidence. Skip redundant work, not required verification. Stop editing when acceptance holds. Use op for grouped tools. Subagents with independent work: wait job background=true wait_ms=120000, then resume via wait_id. Collect every required job before finishing. Use context_pack before broad reads. Graph guides contain excerpts, not edit snapshots. Use verification.missing to plan required checks before a long run. Budget counts all reads. For necessary review only, use focus_reason: final:gap | action | criterion. Define locked requirements before multi-step work. Use task.closeout.ready_parallel and linked run_batch for independent checks and candidate builds. Compare every strict goal and refresh task stage=finish before delivery. No publishing without permission. Only do necessary independent work during tests, then collect original job IDs. Deliver when required evidence is complete. Keep normal approvals.")}else{schema()["instructions"].clone()}}),
             );
         }
         "ping" => reply(&id, json!({})),
@@ -241,8 +242,14 @@ fn request(mut msg: Value) {
             } else {
                 (name.to_owned(), params["arguments"].clone())
             };
+            let worker =
+                params["_meta"]["agentId"].is_string() || params["_meta"]["agent_id"].is_string();
             let background_wait = name == "wait"
-                && (background::enabled()
+                && ((background::enabled() && args["background"] != false)
+                    || (worker
+                        && matches!(tool.as_str(), "job" | "collect_jobs")
+                        && args["background"] != false
+                        && args["wait_ms"].as_u64().unwrap_or(0) >= 5000)
                     || args["background"] == true
                     || args["auto_renew"] == true
                     || args["job_id"]
@@ -273,24 +280,37 @@ fn request(mut msg: Value) {
                     json!({"content":[{"type":"text","text":validation_error(&args, shape, shape)}],"isError":true}),
                 );
             }
+            if !background_wait && matches!(tool.as_str(), "job" | "collect_jobs") {
+                if let Some(fields) = args.as_object_mut() {
+                    fields.remove("background");
+                    fields.remove("auto_renew");
+                }
+            }
             if ACTIVE.fetch_add(1, Ordering::AcqRel) >= 32 {
                 ACTIVE.fetch_sub(1, Ordering::Release);
                 return error(&id, -32000, "Too many pending requests");
             }
             let callback = id.clone();
-            let client_tasks = background::supports(&params);
+            // Explicit tickets let subagents proceed even on clients that synchronously
+            // resolve native MCP tasks before yielding control to a worker.
+            let name_is_stats = name == "stats";
+            let owner = background::owner(&params["_meta"]);
+            let client_tasks =
+                background::supports(&params) && args["background"] != true && !worker;
             if thread::Builder::new()
                 .spawn(move || {
                     let result = std::panic::catch_unwind(|| {
                         if background_wait {
-                            return background::submit(&tool, &args, client_tasks);
+                            return background::submit(&tool, &args, client_tasks, owner);
                         }
                         let (mut body, failed) = runtime::execute(&tool, &args);
                         if let Some(hint) = adjusted {
                             body["adjustment"] = json!(hint);
                         }
-                        if compact_mode() {
-                            background::remind(&mut body);
+                        // Unattributed calls can share a connection. Leave their
+                        // reminders to session hooks or the explicit stats inbox.
+                        if compact_mode() && (owner.is_some() || name_is_stats) {
+                            background::remind(&mut body, owner);
                         }
                         background::content(body, failed)
                     }).unwrap_or_else(|_| background::content(
@@ -333,6 +353,10 @@ fn main() -> io::Result<()> {
             eprintln!("后台等待已结束。请用 pwsh_pool.wait op=job job_id={id} 读取结果，先处理失败，仅继续等待未完成项。不要重交原命令。");
             std::process::exit(2);
         }
+        return Ok(());
+    }
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--resume")) {
+        resume::hook();
         return Ok(());
     }
     installation::load()?;

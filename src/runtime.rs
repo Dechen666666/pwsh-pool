@@ -60,9 +60,14 @@ fn primitive(name: &str, a: &Value, internal: bool) -> Reply {
 
 fn guarded(name: &str, a: &Value, internal: bool) -> Reply {
     // Batch workers have already been admitted together. Never interrupt a committed edit's check.
-    if !internal || matches!(name, "read_files" | "inspect_files" | "search_files") {
+    if !internal {
         if let Some(stop) = crate::finish::before(name, a) {
             return Ok(stop);
+        }
+    }
+    if !internal && matches!(name, "read_files" | "inspect_files") {
+        if let Some(guide) = crate::guide::route(name, a) {
+            return Ok(guide);
         }
     }
     if let Err(why) = guard::before(name, a) {
@@ -197,7 +202,12 @@ fn dispatch(name: &str, a: &Value) -> Reply {
             primitive("job", &request, false)
         }
         "context_pack" => crate::context::run(a),
-        "parallel_batch" | "execute_pipeline" => crate::pipeline::run(name, a),
+        "parallel_batch" | "execute_pipeline" => {
+            if let Some(stop) = crate::finish::before(name, a) {
+                return Ok(stop);
+            }
+            crate::pipeline::run(name, a)
+        }
         "edit_and_check" | "collect_jobs" => crate::checks::run(name, a),
         "task_state" => {
             let mut result = crate::ledger::run(a)?;
@@ -265,6 +275,18 @@ pub fn execute(name: &str, a: &Value) -> (Value, bool) {
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         crate::finish::advise(name, a, &mut b);
     }));
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        crate::coverage::observe(name, a, &mut b);
+    }))
+    .is_err()
+        && b.is_object()
+    {
+        b["verification"] =
+            json!({"status":"unknown","next":"Review missing evidence before delivery."});
+        if b["finish"]["action"] == "deliver" {
+            b["finish"]["action"] = json!("review_evidence");
+        }
+    }
     metrics::record(name, start, status, &b, false);
     (b, failed)
 }

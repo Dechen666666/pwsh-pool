@@ -792,7 +792,7 @@ impl Search<'_> {
         Ok((data, numbers))
     }
 
-    fn run(&self, root: &Path, start: PathBuf, out: &mut Output) -> Res<()> {
+    fn run(&self, root: &Path, start: PathBuf, scopes: &[PathBuf], out: &mut Output) -> Res<()> {
         if !start.is_dir() {
             return Err("Expected search directory".into());
         }
@@ -846,6 +846,13 @@ impl Search<'_> {
                     continue;
                 }
                 let p = entry.path();
+                if !scopes.is_empty()
+                    && !scopes
+                        .iter()
+                        .any(|s| p.starts_with(s) || (info.is_dir() && s.starts_with(&p)))
+                {
+                    continue;
+                }
                 if info.is_dir() {
                     if !memory::protected(&p) {
                         stack.push(p);
@@ -954,9 +961,7 @@ fn run(tool: &str, args: &Value, direct: bool) -> Res<Value> {
     {
         return Err("Expected 1..32 ranges".into());
     }
-    if tool == "search_files"
-        && (patterns.is_empty() || !(files.is_empty() && paths.is_empty() && dirs.is_empty()))
-    {
+    if tool == "search_files" && (patterns.is_empty() || !(files.is_empty() && dirs.is_empty())) {
         return Err("Expected search patterns".into());
     }
     if patterns.is_empty()
@@ -994,7 +999,7 @@ fn run(tool: &str, args: &Value, direct: bool) -> Res<Value> {
     };
     let mut out = Output {
         result: json!({"mode":"direct","exit_code":0,"stderr":""}),
-        left: TEXT_LIMIT,
+        left: number(args, "max_chars", TEXT_LIMIT, 8, 1048576)?.min(TEXT_LIMIT),
         cut: false,
         skipped: 0,
         missing: Vec::new(),
@@ -1006,7 +1011,7 @@ fn run(tool: &str, args: &Value, direct: bool) -> Res<Value> {
     }
     if !paths.is_empty() || !dirs.is_empty() || !patterns.is_empty() {
         let globs = RegexSet::new(globs.iter().map(|s| glob(s))).map_err(|_| "Invalid glob")?;
-        if !paths.is_empty() || !dirs.is_empty() {
+        if tool != "search_files" && (!paths.is_empty() || !dirs.is_empty()) {
             list(&root, &paths, &dirs, &globs, max_entries, compact, &mut out)?;
         }
         if !patterns.is_empty() {
@@ -1029,7 +1034,14 @@ fn run(tool: &str, args: &Value, direct: bool) -> Res<Value> {
                 Some(start.map_err(err)?)
             };
             if let Some(start) = start {
-                opt.run(&root, start, &mut out)?;
+                let mut scopes = Vec::new();
+                if tool == "search_files" {
+                    for name in &paths {
+                        let path = checked(&root, name).map_err(err)?;
+                        scopes.push(path.canonicalize().map_err(err)?);
+                    }
+                }
+                opt.run(&root, start, &scopes, &mut out)?;
             }
         }
     }

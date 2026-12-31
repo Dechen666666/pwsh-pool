@@ -191,7 +191,13 @@ impl Reader {
         }
         self.last = Some(now);
         self.count += 1;
-        let focus = !snapshot && !reason(a);
+        let focus = !snapshot
+            && (!reason(a)
+                || a["focus_reason"].as_str().is_some_and(|r| {
+                    r.contains('|')
+                        && !r.trim_start().starts_with("必要复核:")
+                        && !r.trim_start().starts_with("final:")
+                }));
         if focus && reader_id(a).is_none() && self.before(a).is_err() {
             plan.hint = Some(
                 "Unchanged ranges already returned. Reuse them and request only missing lines.",

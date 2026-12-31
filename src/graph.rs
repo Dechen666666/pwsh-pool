@@ -374,6 +374,49 @@ fn paths() -> Result<(PathBuf, PathBuf), String> {
     Ok((game, path))
 }
 
+/// For navigation only. The game graph often predates a local edit. Keep
+/// anchors only, never share unverified edges with lookup or change_impact.
+pub(crate) fn guide_data(cwd: &Path) -> Option<(PathBuf, Arc<Value>)> {
+    if !uses_configured_game(cwd) {
+        let root = crate::auto_graph::root(cwd).ok()?;
+        let doc = crate::auto_graph::cached(&root)?;
+        return (doc["engine"] == "graphify").then_some((root, doc));
+    }
+    type Anchors = (PathBuf, Stamp, Arc<Value>);
+    static GUIDE: Mutex<Option<Anchors>> = Mutex::new(None);
+    let (root, path) = paths().ok()?;
+    if crate::files::memory_protected(&path)
+        || !path.extension()?.eq_ignore_ascii_case("json")
+        || !directory(path.parent()?).ok()?
+    {
+        return None;
+    }
+    let meta = fs::symlink_metadata(&path).ok()?;
+    if !ordinary(&meta) || !meta.is_file() {
+        return None;
+    }
+    let id = stamp(&meta);
+    let mut cache = GUIDE.lock().ok()?;
+    if let Some((p, s, doc)) = cache.as_ref() {
+        if p == &path && *s == id {
+            return Some((root, doc.clone()));
+        }
+    }
+    let raw = read(&path, GRAPH_LIMIT).ok()?;
+    let mut doc: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()?;
+    doc["links"].as_array()?;
+    let mut nodes = doc.get_mut("nodes")?.take();
+    for node in nodes.as_array_mut()? {
+        node.as_object_mut()?
+            .retain(|k, _| matches!(k.as_str(), "source_file" | "source_location" | "label"));
+    }
+    let mut data = json!({"anchors_only":true});
+    data["nodes"] = nodes;
+    let doc = Arc::new(data);
+    *cache = Some((path, id, doc.clone()));
+    Some((root, doc))
+}
+
 fn configured(refresh_check: bool) -> Result<Option<Arc<Graph>>, String> {
     let (game, path) = paths()?;
     load(&game, &path, refresh_check)

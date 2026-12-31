@@ -99,6 +99,8 @@ impl Flow {
         let test = scoped
             || crate::guard::is_check(cmd)
             || lc.contains("run_tests_fast.ps1")
+            || lc.contains("voyage_run.ps1")
+            || lc.contains("--headless")
             || lc.contains("playtest")
             || lc.contains("smoke_test");
         self.closing |= test
@@ -130,7 +132,7 @@ impl Flow {
         if report {
             rounds = self.checklist(a, b)
         }
-        if (name == "batch_edit" && b["verified"] == true)
+        if (name == "batch_edit" && b["verified"] == true && a["preview"] != true)
             || (name == "edit_and_check" && b["receipt"].is_string())
         {
             self.idle = 0;
@@ -191,7 +193,8 @@ impl Flow {
             );
         }
         let stalled = self.idle >= 4 && self.idle % 4 == 0;
-        if !self.closing && !report && !(stalled && self.task.is_some()) {
+        if !self.closing && !report && self.pending.is_empty() && !(stalled && self.task.is_some())
+        {
             return None;
         }
         let (action, hint) = if rounds >= 3 {
@@ -262,7 +265,14 @@ fn root_key(a: &Value) -> Option<Key> {
 pub(crate) fn before(name: &str, a: &Value) -> Option<Value> {
     if !matches!(
         name,
-        "read_files" | "search_files" | "inspect_files" | "run_short" | "start_long" | "run_batch"
+        "read_files"
+            | "search_files"
+            | "inspect_files"
+            | "parallel_batch"
+            | "execute_pipeline"
+            | "run_short"
+            | "start_long"
+            | "run_batch"
     ) {
         return None;
     }
@@ -328,12 +338,21 @@ pub(crate) fn advise(name: &str, a: &Value, b: &mut Value) {
     if b["status"] == "checkpoint_required" {
         return;
     }
+    flow.account(name, a, b);
     if let Some(h) = flow.observe(name, a, b) {
         b["finish"] = h
     }
     if matches!(
         name,
-        "read_files" | "inspect_files" | "search_files" | "run_short" | "start_long" | "run_batch"
+        "read_files"
+            | "inspect_files"
+            | "search_files"
+            | "context_pack"
+            | "parallel_batch"
+            | "execute_pipeline"
+            | "run_short"
+            | "start_long"
+            | "run_batch"
     ) {
         if let Some(h) = flow.budget_hint() {
             b["budget_hint"] = h

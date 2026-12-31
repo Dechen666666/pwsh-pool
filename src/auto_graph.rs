@@ -65,7 +65,7 @@ pub fn root(cwd: &Path) -> Result<PathBuf> {
     source::discover(cwd)
 }
 
-fn directory(project: &Path) -> Result<PathBuf> {
+fn directory(project: &Path, create: bool) -> Result<PathBuf> {
     let base = env::var_os("PWSH_POOL_GRAPH_CACHE")
         .map(PathBuf::from)
         .or_else(|| {
@@ -98,7 +98,9 @@ fn directory(project: &Path) -> Result<PathBuf> {
         return Err("Invalid graph cache path".into());
     }
     let dir = base.join(format!("{:x}", Sha256::digest(workspace.as_bytes())));
-    fs::create_dir_all(&dir).map_err(|_| "Cannot create graph cache")?;
+    if create {
+        fs::create_dir_all(&dir).map_err(|_| "Cannot create graph cache")?;
+    }
     if !source::local(&dir) {
         return Err("Unsafe graph cache directory".into());
     }
@@ -126,6 +128,32 @@ fn inputs(project: &Path) -> Result<(String, source::Entries)> {
         stamp.push_str(&format!("-project-v1-{modified}-{created}-{size}"));
     }
     Ok((stamp, files))
+}
+
+/// Query only published or existing project graphs. Never start indexing on a read.
+pub(crate) fn cached(project: &Path) -> Option<Arc<Value>> {
+    let external = provider::project_file(project).is_some();
+    let dir = directory(project, external).ok()?;
+    if !external && !dir.join("current.json").is_file() {
+        return None;
+    }
+    let (stamp, files) = inputs(project).ok()?;
+    if let Some(graph) = lookup(&dir, &stamp) {
+        return Some(graph);
+    }
+    if !external {
+        return None;
+    }
+    let graph = Arc::new(provider::project_only(project, &dir, files)?);
+    if inputs(project).ok()?.0 != stamp {
+        return None;
+    }
+    *LAST.lock().ok()? = Some(Cached {
+        dir,
+        stamp,
+        graph: graph.clone(),
+    });
+    Some(graph)
 }
 
 fn publish(
@@ -162,7 +190,7 @@ fn publish(
 pub fn fetch(cwd: &Path, wait: Duration) -> Result<Arc<Value>> {
     let project = root(cwd)?;
     let exe = provider::executable().ok();
-    let dir = directory(&project)?;
+    let dir = directory(&project, true)?;
     let (stamp, files) = inputs(&project)?;
     if files.is_empty() {
         return Err("No graph sources".into());

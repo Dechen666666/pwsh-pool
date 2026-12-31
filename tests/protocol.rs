@@ -311,6 +311,64 @@ fn read_versions_edit_only_the_observed_revision() {
 }
 
 #[test]
+fn v11_runner_is_not_its_own_test() {
+    let dir = Sandbox::new();
+    let root = dir.0.join("repo");
+    let path = "game/tests/visual/voyage_runner.gd";
+    let target = "game/tests/unit/test_voyage_runner.gd";
+    fs::create_dir_all(root.join("game/tests/visual")).unwrap();
+    fs::create_dir_all(root.join("game/tests/unit")).unwrap();
+    fs::write(root.join(path), "first\nsecond\n").unwrap();
+    fs::write(root.join(target), "test\n").unwrap();
+    let config = dir.0.join("policy.json");
+    fs::write(&config, json!({"roots":[dir.0]}).to_string()).unwrap();
+    assert!(Command::new("git")
+        .current_dir(&root)
+        .args(["init", "-q"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let mut c = Client::launch(
+        &root,
+        Command::new(env!("CARGO_BIN_EXE_pwsh-pool"))
+            .arg("--compact")
+            .env("PWSH_POOL_POLICY_FILE", config),
+    );
+    let snap = c.tool(
+        "edit",
+        json!({"op":"edit_snapshot","cwd":root,"files":[
+            {"path":path,"start":1,"end":1},{"path":path,"start":2,"end":2}]}),
+    );
+    assert!(snap["version"].is_string(), "{snap}");
+    let edit = c.tool(
+        "edit",
+        json!({"op":"batch_edit","cwd":root,"version":snap["version"],
+            "edits":[{"path":path,"old":"second","new":"changed"}]}),
+    );
+    assert_eq!(edit["verified"], true, "{edit}");
+    assert_eq!(edit["verification"]["tests"], json!([target]), "{edit}");
+    assert_eq!(edit["verification"]["missing"], json!([path]), "{edit}");
+    let work = c.tool(
+        "run",
+        json!({"op":"start_long","cwd":root,"command":"Write-Output 'voyage_run.ps1'"}),
+    );
+    assert_eq!(work["running"], true, "{work}");
+    assert_eq!(
+        work["verification"]["background_work"]["uncovered"],
+        json!([path]),
+        "{work}"
+    );
+    let done = c.tool(
+        "wait",
+        json!({"op":"job","job_id":work["job_id"],"wait_ms":600000,"max_chars":4096}),
+    );
+    assert_eq!(done["exit_code"], 0, "{done}");
+    assert_eq!(done["verification"]["status"], "review", "{done}");
+    assert_eq!(done["verification"]["missing"], json!([path]));
+}
+
+#[test]
 fn single_report_read_preserves_the_tail() {
     let dir = Sandbox::new();
     let root = &dir.0;

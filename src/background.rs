@@ -120,7 +120,7 @@ pub fn control(id: &Value, method: &str, params: &Value) -> bool {
             json!({"resultType":"complete","supportedVersions":[REV,"2025-11-25","2025-06-18","2025-03-26","2024-11-05"],
             "_meta":{"io.modelcontextprotocol/serverInfo":{"name":"pwsh_pool","version":"8"}},
             "capabilities":{"tools":{"listChanged":false},"extensions":{(CAP):{}}},
-            "instructions":"Start long checks once. Pending wait calls run in background. Only do necessary independent work or await notification. Use task stage=finish to focus on remaining acceptance gaps. Process failures first, then collect only pending_job_ids. Never infer success from background acceptance."}),
+            "instructions":"Start long checks once. Pending wait calls run in background. Check verification.missing and verification.next before waiting. Only do independent required work that leaves test inputs unchanged. Otherwise await notification. Use task stage=finish to focus on remaining acceptance gaps. Process failures first, then collect only pending_job_ids. Never infer success from background acceptance."}),
         );
         return true;
     }
@@ -210,6 +210,22 @@ fn snapshot(tool: &str, a: &Value) -> (Value, bool, bool) {
 }
 
 fn hint(tool: &str, b: &Value) -> String {
+    if let Some(next) = b["verification"]["next"].as_str() {
+        let missing = b["verification"]["missing"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .take(3)
+            .collect::<Vec<_>>()
+            .join(", ");
+        if !missing.is_empty() {
+            return format!(
+                "已转后台。先核对未覆盖项 {missing}。不要改待测输入或启动互斥任务。{next}"
+            );
+        }
+        return format!("已转后台。{next}");
+    }
     match tool {
         "collect_jobs" => {
             let count = b["pending_job_ids"].as_array().map_or(0, Vec::len);
@@ -265,8 +281,10 @@ fn work(tool: &str, a: &Value, stop: &Arc<AtomicBool>) -> (Value, bool) {
     }
     if pending {
         body["wait_expired"] = json!(true);
-        body["wait_hint"] =
-            json!("等待上限已到，原任务仍在运行。只做必要的独立工作，需要结果时收取原任务。");
+        body["wait_hint"] = json!(format!(
+            "等待窗口已结束，原任务继续。{} 仍需结果时只收取原任务。",
+            hint(tool, &body)
+        ));
     }
     (body, failed)
 }
@@ -307,7 +325,7 @@ pub fn submit(tool: &str, a: &Value, native: bool) -> Value {
         .as_u64()
         .unwrap_or(if tool == "job" { 0 } else { 10_000 });
     if a["action"] == "log"
-        || ms > 120_000
+        || ms > 600_000
         || (a.get("wait_ms").is_some() && !a["wait_ms"].is_u64())
     {
         let (body, failed) = runtime::execute(tool, a);

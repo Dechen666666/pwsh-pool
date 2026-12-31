@@ -13,17 +13,17 @@ const GROUPS: &[(&str, &[&str], &str)] = &[
             "parallel_batch",
             "execute_pipeline",
         ],
-        "For unfamiliar code start with context_pack(query=symbol) using Graphify and source confirmation. Prefer exact lines. If checkpoint_required, narrow the request or give focus_reason as gap | action | pass criterion. Eligible Git reads via read_files or inspect_files return version for edit. Nested items and steps use native names and args without cwd.",
+        "For unfamiliar code start with context_pack(query=symbol) using Graphify and source confirmation. Prefer exact lines. Graph guides return partial source without version. All reads count. At a checkpoint narrow the request. Only for necessary review use focus_reason: final:gap | action | pass criterion. Eligible Git reads via read_files or inspect_files return version for edit. Nested items and steps use native names and args without cwd.",
     ),
     (
         "run",
         &["run_short", "start_long", "run_batch", "cancel_job"],
-        "Absolute cwd. Short timeout_ms or long timeout_s. Use focused tests. For required full or final checks specify focus_reason as gap | action | pass criterion. run_batch runs 1..4 independent commands concurrently in one cwd, returning ordered results. Resume job_id via wait. cancel_job takes only your own job_id.",
+        "Absolute cwd. Short timeout_ms 100..10000 or long timeout_s. Review verification.missing before launching a long check. Use focused tests. For required full or final checks specify focus_reason as gap | action | pass criterion. run_batch runs 1..4 independent commands concurrently in one cwd, returning ordered results. Resume job_id via wait. cancel_job takes only your own job_id.",
     ),
     (
         "wait",
         &["job", "collect_jobs", "wait_for"],
-        "job takes job_id, collect_jobs takes job_ids. wait_for takes job_id, cwd + file, log or pid. Claude: pending waits go to background. Do only necessary independent work or await completion. Collect only pending_job_ids after first completion. Skip duplicate waits. Read-only.",
+        "job takes job_id, collect_jobs takes job_ids. Read verification.next for independent work or await the same job. wait_for takes job_id, cwd + file, log or pid. Claude: pending waits go to background. Do only necessary independent work or await completion. Collect only pending_job_ids after first completion. Skip duplicate waits. Read-only.",
     ),
     (
         "edit",

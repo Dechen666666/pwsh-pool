@@ -165,6 +165,16 @@ pub fn project_file(root: &Path) -> Option<(PathBuf, u64, u64, u64)> {
     ))
 }
 
+pub(super) fn project_only(root: &Path, cache: &Path, mut files: Entries) -> Option<Value> {
+    if root.join(".git").exists() {
+        let tmp = cache.join(Uuid::new_v4().to_string());
+        fs::create_dir(&tmp).ok()?;
+        let scratch = Scratch(tmp);
+        git_filter(root, &scratch.0, &mut files).ok()?;
+    }
+    existing(root, &files)
+}
+
 fn existing(root: &Path, files: &Entries) -> Option<Value> {
     let (path, mtime, _, _) = project_file(root)?;
     if files.values().any(|(_, modified, _)| *modified > mtime) {

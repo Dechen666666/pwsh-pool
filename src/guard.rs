@@ -566,6 +566,12 @@ impl Tests {
     }
 }
 
+pub(crate) fn whole_runner(command: &str) -> bool {
+    FULL_FAST.is_match(command)
+        || (CHECK.is_match(command)
+            && (command.ends_with("run_tests.ps1") || command.ends_with("check_project.ps1")))
+}
+
 pub(crate) fn is_check(command: &str) -> bool {
     CHECK.is_match(command) || FULL_FAST.is_match(command)
 }

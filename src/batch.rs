@@ -38,6 +38,9 @@ fn prepare(a: &Value) -> Result<Vec<Value>, String> {
 
 pub(super) fn run(a: &Value) -> Reply {
     let requests = prepare(a)?;
+    if let Some(stop) = crate::finish::before("run_batch", a) {
+        return Ok(stop);
+    }
     let token = metrics::capture();
     let results = thread::scope(|scope| {
         let workers: Vec<_> = requests

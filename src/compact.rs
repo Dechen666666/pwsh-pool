@@ -13,12 +13,12 @@ const GROUPS: &[(&str, &[&str], &str)] = &[
             "parallel_batch",
             "execute_pipeline",
         ],
-        "Use files for slices, patterns for search, query for context_pack. Eligible Git reads via read_files or inspect_files return version for edit. Nested items and steps use native names and args without cwd.",
+        "For unfamiliar code start with context_pack(query=symbol) using Graphify and source confirmation. Prefer exact lines. If checkpoint_required, narrow the request or give focus_reason as gap | action | pass criterion. Eligible Git reads via read_files or inspect_files return version for edit. Nested items and steps use native names and args without cwd.",
     ),
     (
         "run",
         &["run_short", "start_long", "run_batch", "cancel_job"],
-        "Absolute cwd. Short timeout_ms or long timeout_s. run_batch runs 1..4 independent commands concurrently in one cwd, returning ordered results. Resume job_id via wait. cancel_job takes only your own job_id.",
+        "Absolute cwd. Short timeout_ms or long timeout_s. Use focused tests. For required full or final checks specify focus_reason as gap | action | pass criterion. run_batch runs 1..4 independent commands concurrently in one cwd, returning ordered results. Resume job_id via wait. cancel_job takes only your own job_id.",
     ),
     (
         "wait",

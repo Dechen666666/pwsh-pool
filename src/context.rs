@@ -523,7 +523,12 @@ impl Evidence {
         self.partial |= incomplete(&body);
         for hit in array(&body["matches"]).iter().take(6) {
             let label = hit["path"].as_str().unwrap_or("").replace('\\', "/");
-            if !req.allowed(&label) {
+            if !req.allowed(&label)
+                || (!req.file
+                    && label
+                        .split('/')
+                        .any(|part| part.eq_ignore_ascii_case("graphify-out")))
+            {
                 continue;
             }
             let n = hit["line"].as_u64().ok_or("invalid hit")? as usize;
@@ -569,6 +574,10 @@ impl Evidence {
                 Ok(graph) if !failed(&graph) => {
                     if incomplete(&graph) {
                         self.warn("incomplete graph");
+                        self.partial = true;
+                    }
+                    if graph["origin"] == "project" {
+                        self.out["graph_origin"] = json!("project");
                         self.partial = true;
                     }
                     self.confirm(req, &graph, call)?;

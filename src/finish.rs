@@ -1,4 +1,6 @@
-//! Connection-local closeout hints. Never run, suppress or attest to a check.
+//! Connection-local closeout feedback and broad-work checkpoints.
+#[path = "budget.rs"]
+mod budget;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
@@ -20,6 +22,7 @@ struct Flow {
     remaining: Option<usize>,
     closing: bool,
     idle: u32,
+    budget: budget::Budget,
     failures: HashMap<Key, u32>,
     pending: HashMap<Key, Option<Key>>,
 }
@@ -42,6 +45,7 @@ impl Flow {
         let gaps = rows(&b["gaps"]);
         let mark = key(&json!([b["counts"], gaps, b["stale_ids"]]).to_string());
         if self.snapshot.replace(mark) != Some(mark) {
+            self.budget = budget::Budget::default();
             self.idle = 0;
         }
         self.remaining = Some(gaps.len());
@@ -132,6 +136,7 @@ impl Flow {
             self.idle = 0;
             self.remaining = None;
             self.snapshot = None;
+            self.budget = budget::Budget::default();
         }
         match name {
             "start_long" | "run_short" => rounds = self.launch(a, b, &b["job_id"], false),
@@ -246,6 +251,46 @@ impl Flow {
     }
 }
 
+fn root_key(a: &Value) -> Option<Key> {
+    Some(key(&a["cwd"]
+        .as_str()?
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_lowercase()))
+}
+
+pub(crate) fn before(name: &str, a: &Value) -> Option<Value> {
+    if !matches!(
+        name,
+        "read_files" | "search_files" | "inspect_files" | "run_short" | "start_long" | "run_batch"
+    ) {
+        return None;
+    }
+    let root = root_key(a)?;
+    let mut flows = FLOWS.lock().ok()?;
+    if let Some(f) = flows.get_mut(&root) {
+        if f.last
+            .is_some_and(|t| t.elapsed() >= Duration::from_secs(1800))
+        {
+            *f = Flow::default()
+        }
+        f.last = Some(Instant::now());
+        return f.admit(name, a);
+    }
+    if flows.len() >= 32 {
+        if let Some(old) = flows.iter().min_by_key(|(_, f)| f.last).map(|(k, _)| *k) {
+            flows.remove(&old);
+        }
+    }
+    let mut fresh = Flow {
+        last: Some(Instant::now()),
+        ..Default::default()
+    };
+    let decision = fresh.admit(name, a);
+    flows.insert(root, fresh);
+    decision
+}
+
 pub(crate) fn advise(name: &str, a: &Value, b: &mut Value) {
     if !b.is_object() || matches!(name, "session_stats" | "plan_tasks") {
         return;
@@ -273,15 +318,26 @@ pub(crate) fn advise(name: &str, a: &Value, b: &mut Value) {
         }
         return;
     }
-    let Some(cwd) = a["cwd"].as_str() else { return };
-    let root = key(&cwd.replace('\\', "/").trim_end_matches('/').to_lowercase());
+    let Some(root) = root_key(a) else { return };
     if flows.len() >= 32 && !flows.contains_key(&root) {
         if let Some(old) = flows.iter().min_by_key(|(_, f)| f.last).map(|(k, _)| *k) {
             flows.remove(&old);
         }
     }
-    if let Some(h) = flows.entry(root).or_default().observe(name, a, b) {
+    let flow = flows.entry(root).or_default();
+    if b["status"] == "checkpoint_required" {
+        return;
+    }
+    if let Some(h) = flow.observe(name, a, b) {
         b["finish"] = h
+    }
+    if matches!(
+        name,
+        "read_files" | "inspect_files" | "search_files" | "run_short" | "start_long" | "run_batch"
+    ) {
+        if let Some(h) = flow.budget_hint() {
+            b["budget_hint"] = h
+        }
     }
 }
 

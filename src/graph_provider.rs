@@ -146,7 +146,41 @@ pub fn published(path: &Path, signature: &str) -> Option<Value> {
     Some(graph)
 }
 
-pub fn extract(root: &Path, cache: &Path, exe: &Path, mut files: Entries) -> Result<Value> {
+pub fn project_file(root: &Path) -> Option<(PathBuf, u64, u64, u64)> {
+    use std::os::windows::fs::MetadataExt;
+    let path = root.join("graphify-out/graph.json");
+    let meta = fs::symlink_metadata(&path).ok()?;
+    if !meta.is_file()
+        || meta.len() > source::MAX_BYTES
+        || !source::local(&path)
+        || crate::files::memory_protected(&path)
+    {
+        return None;
+    }
+    Some((
+        path,
+        meta.last_write_time(),
+        meta.creation_time(),
+        meta.len(),
+    ))
+}
+
+fn existing(root: &Path, files: &Entries) -> Option<Value> {
+    let (path, mtime, _, _) = project_file(root)?;
+    if files.values().any(|(_, modified, _)| *modified > mtime) {
+        return None;
+    }
+    let data = bounded_read(&path, source::MAX_BYTES).ok()?;
+    let raw: Value =
+        serde_json::from_slice(data.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&data)).ok()?;
+    let mut graph = filtered(&raw, files).ok()?;
+    graph["origin"] = json!("project");
+    // External graphs lack a verified manifest. Never claim full coverage.
+    graph["partial"] = json!(true);
+    Some(graph)
+}
+
+pub fn extract(root: &Path, cache: &Path, exe: Option<&Path>, mut files: Entries) -> Result<Value> {
     let tmp = cache.join(Uuid::new_v4().to_string());
     fs::create_dir(&tmp).map_err(|_| "Cannot create isolated graph input")?;
     let scratch = Scratch(tmp);
@@ -156,6 +190,10 @@ pub fn extract(root: &Path, cache: &Path, exe: &Path, mut files: Entries) -> Res
     if files.is_empty() {
         return Err("No supported source files".into());
     }
+    if let Some(graph) = existing(root, &files) {
+        return Ok(graph);
+    }
+    let exe = exe.ok_or("No fresh graph or Graphify provider. Use scoped search.")?;
     for (rel, (len, _, _)) in &files {
         let to = mirror.join(rel);
         let bytes = bounded_read(&root.join(rel), *len)?;
@@ -187,6 +225,10 @@ pub fn extract(root: &Path, cache: &Path, exe: &Path, mut files: Entries) -> Res
     wait(&mut c, 90)?;
     let bytes = bounded_read(&output.join("graphify-out/graph.json"), source::MAX_BYTES)?;
     let raw: Value = serde_json::from_slice(&bytes).map_err(|_| "Invalid Graphify output")?;
+    filtered(&raw, &files)
+}
+
+fn filtered(raw: &Value, files: &Entries) -> Result<Value> {
     let mut nodes = Vec::new();
     let mut links = Vec::new();
     let mut ids = HashSet::new();
@@ -196,6 +238,7 @@ pub fn extract(root: &Path, cache: &Path, exe: &Path, mut files: Entries) -> Res
             continue;
         };
         let path = name.replace('\\', "/");
+        let path = path.strip_prefix("./").unwrap_or(&path).to_owned();
         if !files.contains_key(&path) {
             continue;
         }
@@ -205,7 +248,9 @@ pub fn extract(root: &Path, cache: &Path, exe: &Path, mut files: Entries) -> Res
         let Some(label) = n["label"].as_str().filter(|s| s.len() <= 512) else {
             continue;
         };
-        ids.insert(&n["id"]);
+        if !ids.insert(&n["id"]) {
+            return Err("Duplicate graph ID".into());
+        }
         indexed.insert(path.clone());
         nodes.push(json!({"source_file":path,"source_location":n["source_location"],"id":n["id"],"label":label}));
     }

@@ -59,6 +59,12 @@ fn primitive(name: &str, a: &Value, internal: bool) -> Reply {
 }
 
 fn guarded(name: &str, a: &Value, internal: bool) -> Reply {
+    // Batch workers have already been admitted together. Never interrupt a committed edit's check.
+    if !internal || matches!(name, "read_files" | "inspect_files" | "search_files") {
+        if let Some(stop) = crate::finish::before(name, a) {
+            return Ok(stop);
+        }
+    }
     if let Err(why) = guard::before(name, a) {
         let mut result = json!({"ok":false,"executed":false,"focus":why});
         if why.starts_with("A matching check exited with code 0.") {

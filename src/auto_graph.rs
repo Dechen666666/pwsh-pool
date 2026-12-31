@@ -40,8 +40,9 @@ pub fn default_root() -> Result<PathBuf> {
 }
 
 pub fn available(cwd: &Path) -> Option<PathBuf> {
-    provider::executable().ok()?;
-    root(cwd).ok()
+    let project = root(cwd).ok()?;
+    (provider::project_file(&project).is_some() || provider::executable().is_ok())
+        .then_some(project)
 }
 
 pub fn changed(cwd: &Path) {
@@ -119,10 +120,18 @@ fn lookup(dir: &Path, stamp: &str) -> Option<Arc<Value>> {
     Some(graph)
 }
 
+fn inputs(project: &Path) -> Result<(String, source::Entries)> {
+    let (mut stamp, files) = source::scan(project)?;
+    if let Some((_, modified, created, size)) = provider::project_file(project) {
+        stamp.push_str(&format!("-project-v1-{modified}-{created}-{size}"));
+    }
+    Ok((stamp, files))
+}
+
 fn publish(
     root: &Path,
     dir: &Path,
-    exe: &Path,
+    exe: Option<&Path>,
     stamp: &str,
     entries: source::Entries,
 ) -> Result<()> {
@@ -139,7 +148,7 @@ fn publish(
             .and_then(|_| f.sync_all())
             .map_err(|_| "Cannot write graph")?;
         drop(f);
-        if source::scan(root)?.0 != stamp {
+        if inputs(root)?.0 != stamp {
             return Err("Source changed during graph refresh".into());
         }
         fs::rename(&tmp, dir.join("current.json")).map_err(|_| "Cannot publish graph".into())
@@ -152,9 +161,9 @@ fn publish(
 
 pub fn fetch(cwd: &Path, wait: Duration) -> Result<Arc<Value>> {
     let project = root(cwd)?;
-    let exe = provider::executable()?;
+    let exe = provider::executable().ok();
     let dir = directory(&project)?;
-    let (stamp, files) = source::scan(&project)?;
+    let (stamp, files) = inputs(&project)?;
     if files.is_empty() {
         return Err("No graph sources".into());
     }
@@ -180,7 +189,7 @@ pub fn fetch(cwd: &Path, wait: Duration) -> Result<Arc<Value>> {
             thread::Builder::new()
                 .name("graph-refresh".into())
                 .spawn(move || {
-                    let result = publish(&project, &d, &exe, &s, files);
+                    let result = publish(&project, &d, exe.as_deref(), &s, files);
                     drop(lease);
                     let _ = tx.send(result);
                 })
@@ -210,6 +219,29 @@ pub fn fetch(cwd: &Path, wait: Duration) -> Result<Arc<Value>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn project_graph_has_a_consistent_stamp_and_rejects_outside_nodes() {
+        let dir = env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let project = dir.join("work");
+        let graph = project.join("graphify-out/graph.json");
+        let cache = dir.join("cache");
+        fs::create_dir_all(graph.parent().unwrap()).unwrap();
+        fs::create_dir(&cache).unwrap();
+        fs::write(project.join("a.py"), "def check(): pass").unwrap();
+        fs::write(&graph, r#"{"nodes":[{"id":"a","source_file":"./a.py","label":"check","source_location":"L1"},{"id":"b","source_file":"../b.py","label":"outside"}],"edges":[]}"#).unwrap();
+        let (stamp, files) = inputs(&project).unwrap();
+        publish(&project, &cache, None, &stamp, files).unwrap();
+        let doc = provider::published(&cache.join("current.json"), &stamp).unwrap();
+        assert_eq!(doc["nodes"].as_array().unwrap().len(), 1);
+        assert_eq!(doc["origin"], "project");
+        assert_eq!(doc["partial"], true);
+        fs::write(&graph, "invalid").unwrap();
+        let (changed, files) = inputs(&project).unwrap();
+        assert_ne!(stamp, changed);
+        assert!(publish(&project, &cache, None, &changed, files).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn roots_and_freshness() {
         let dir = env::temp_dir().join(uuid::Uuid::new_v4().to_string());

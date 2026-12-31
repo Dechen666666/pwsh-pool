@@ -208,7 +208,7 @@ fn request(mut msg: Value) {
             reply(
                 &id,
                 json!({"protocolVersion":v,"capabilities":{"tools":{"listChanged":false}},
-                "serverInfo":{"name":"pwsh_pool","version":env!("CARGO_PKG_VERSION")},"instructions":if compact_mode(){json!("Use op for grouped tools. Read only missing context. Run scoped checks first. Use task for multi-step acceptance, stage=finish for closeout. Only do necessary independent work during tests, then collect original job IDs. Deliver when required evidence is complete. Keep normal approvals.")}else{schema()["instructions"].clone()}}),
+                "serverInfo":{"name":"pwsh_pool","version":env!("CARGO_PKG_VERSION")},"instructions":if compact_mode(){json!("Use op for grouped tools. Use context_pack for graph-guided source excerpts. Run scoped checks first. At checkpoints use focus_reason: gap | action | pass criterion. Use task for multi-step acceptance, stage=finish for closeout. Only do necessary independent work during tests, then collect original job IDs. Deliver when required evidence is complete. Keep normal approvals.")}else{schema()["instructions"].clone()}}),
             );
         }
         "ping" => reply(&id, json!({})),

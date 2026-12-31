@@ -7,7 +7,7 @@ pub fn extend(tools: &mut Vec<Value>) {
             "read_files" | "inspect_files" | "search_files" | "edit_snapshot" | "run_short"
             | "start_long" => {
                 t["inputSchema"]["properties"]["focus_reason"] = json!({"type":"string","minLength":3,"maxLength":1024,
-                    "description":"Reason for a necessary repeat or complete read. At a budget checkpoint use three fields: gap | action | pass criterion."});
+                    "description":"All reads count. Prefer exact ranges. Necessary review only: final:gap | action | pass criterion."});
             }
             "plan_tasks" => {
                 let p = &mut t["inputSchema"]["properties"]["tasks"]["items"]["properties"];
@@ -82,6 +82,15 @@ pub fn extend(tools: &mut Vec<Value>) {
         ) {
             p["agent_id"] = json!({"type":"string","minLength":1,"maxLength":128,"description":"Stable reader ID when agents share a connection."});
         }
+        if matches!(
+            name.as_str(),
+            "job" | "read_files" | "inspect_files" | "search_files"
+        ) {
+            p["max_chars"] = json!({"type":"integer","minimum":8,"maximum":1048576,"description":"Bound previews within native limits. Check truncated."});
+        }
+        if name == "search_files" {
+            p["paths"] = json!({"type":"array","minItems":1,"maxItems":32,"items":{"type":"string","minLength":1,"maxLength":1024},"description":"Only these project-relative files or directories, intersected with base and globs."});
+        }
         match name.as_str() {
             "inspect_files"=> p["compact"]=json!({"type":"boolean","description":"List paths only. Directories end with /."}),
             "batch_edit"=>{
@@ -94,7 +103,7 @@ pub fn extend(tools: &mut Vec<Value>) {
             "parallel_batch"=>p["items"]["items"]["properties"]["args"]["properties"]["compact"]=json!({"type":"boolean"}),
             "collect_jobs" | "job" => {
                 p["wait_ms"]["minimum"]=json!(0);
-                p["wait_ms"]["maximum"]=json!(120000);
+                p["wait_ms"]["maximum"]=json!(600000);
                 if name=="job" {
                     p["action"]["enum"]=json!(["status","cancel","log"]);
                     p["cursor"]=json!({"type":"object","additionalProperties":false,"description":"Pass {} for incremental output, then send the returned cursor.","properties":{"stdout":{"type":"integer","minimum":0},"stderr":{"type":"integer","minimum":0}}});

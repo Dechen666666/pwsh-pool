@@ -471,6 +471,7 @@ pub(super) fn job(args: &Value) -> Reply {
         _ => return Err("Expected status, log or cancel".into()),
     };
     let wait = arg_num(args, "wait_ms", 0, 0, 120000)?;
+    let cap = arg_num(args, "max_chars", 32768, 8, 1048576)?.min(32768);
     let task = lock(&JOBS)
         .iter()
         .find(|(id, _)| id == key)
@@ -487,7 +488,12 @@ pub(super) fn job(args: &Value) -> Reply {
             "stderr" => &s.err,
             _ => return Err("Invalid stream".into()),
         };
-        let mut page = log.page(args)?;
+        let mut page_args = args.clone();
+        if args.get("max_chars").is_some() {
+            let length = arg_num(args, "length", cap, 1, 65536)?;
+            page_args["length"] = json!(length.min(cap));
+        }
+        let mut page = log.page(&page_args)?;
         page["action"] = json!("log");
         page["job_id"] = json!(key);
         page["running"] = json!(s.done.is_none());
@@ -510,11 +516,23 @@ pub(super) fn job(args: &Value) -> Reply {
                 .get(name)
                 .and_then(Value::as_u64)
                 .unwrap_or(0);
-            let page = log.page(&json!({"offset":offset,"length":16384}))?;
+            let page = log.page(&json!({"offset":offset,"length":cap/2}))?;
             status[name] = page["text"].clone();
             status["cursor"][name] = page["next_offset"].clone();
             status["has_more"][name] = page["has_more"].clone();
             status["truncated"] = json!(status["truncated"] == true || page["truncated"] == true);
+        }
+    }
+    if args.get("cursor").is_none() && cap < 32768 {
+        for name in ["stdout", "stderr"] {
+            if let Some(text) = status[name].as_str() {
+                if let Some((cut, _)) = text.char_indices().nth((cap / 2) as usize) {
+                    status[name] = json!(&text[..cut]);
+                    status["truncated"] = json!(true);
+                    status["read_hint"] =
+                        json!("Read remaining output with action=log and stream.");
+                }
+            }
         }
     }
     Ok(status)

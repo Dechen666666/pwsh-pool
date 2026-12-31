@@ -5,6 +5,8 @@ mod bell;
 mod broker;
 mod capacity;
 mod compact;
+mod compat;
+mod coverage;
 mod finish;
 mod installation;
 mod logbook;
@@ -26,6 +28,7 @@ mod editor;
 mod files;
 mod graph;
 mod guard;
+mod guide;
 mod impact;
 mod ledger;
 mod metrics;
@@ -208,7 +211,7 @@ fn request(mut msg: Value) {
             reply(
                 &id,
                 json!({"protocolVersion":v,"capabilities":{"tools":{"listChanged":false}},
-                "serverInfo":{"name":"pwsh_pool","version":env!("CARGO_PKG_VERSION")},"instructions":if compact_mode(){json!("Use op for grouped tools. Use context_pack for graph-guided source excerpts. Run scoped checks first. At checkpoints use focus_reason: gap | action | pass criterion. Use task for multi-step acceptance, stage=finish for closeout. Only do necessary independent work during tests, then collect original job IDs. Deliver when required evidence is complete. Keep normal approvals.")}else{schema()["instructions"].clone()}}),
+                "serverInfo":{"name":"pwsh_pool","version":env!("CARGO_PKG_VERSION")},"instructions":if compact_mode(){json!("Use op for grouped tools. Use context_pack before broad reads. Graph guides contain excerpts, not edit snapshots. Use verification.missing to plan required checks before a long run. Budget counts all reads. For necessary review only, use focus_reason: final:gap | action | criterion. Use task for multi-step acceptance, stage=finish for closeout. Only do necessary independent work during tests, then collect original job IDs. Deliver when required evidence is complete. Keep normal approvals.")}else{schema()["instructions"].clone()}}),
             );
         }
         "ping" => reply(&id, json!({})),
@@ -235,6 +238,8 @@ fn request(mut msg: Value) {
             } else {
                 (name.to_owned(), params["arguments"].clone())
             };
+            let adjusted =
+                compat::normalize(&tool, &mut args, name == "wait" && background::enabled());
             let Some(def) = schema()["tools"]
                 .as_array()
                 .unwrap()
@@ -273,6 +278,9 @@ fn request(mut msg: Value) {
                             return background::submit(&tool, &args, client_tasks);
                         }
                         let (mut body, failed) = runtime::execute(&tool, &args);
+                        if let Some(hint) = adjusted {
+                            body["adjustment"] = json!(hint);
+                        }
                         if background::enabled() {
                             background::remind(&mut body);
                         }

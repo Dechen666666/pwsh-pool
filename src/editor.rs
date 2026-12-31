@@ -261,8 +261,10 @@ fn snapshot(root: &Path, files: &Value) -> Res<Value> {
         fields(f, &["path", "start", "end"])?;
         let name = string(f, "path")?;
         policy::validate(name)?;
-        if !seen.insert(name.to_lowercase()) {
-            return Err("duplicate source files".into());
+        if seen.insert(name.to_lowercase()) {
+            names.push(name.to_owned());
+        } else if !names.iter().any(|n| n == name) {
+            return Err("ambiguous source path case".into());
         }
         let start = f
             .get("start")
@@ -277,14 +279,13 @@ fn snapshot(root: &Path, files: &Value) -> Res<Value> {
         if end < start {
             return Err("invalid range".into());
         }
-        names.push(name.to_string());
-        ranges.push((start, end));
+        ranges.push((name, start, end));
     }
     let (identity, before, stamps) = transaction::snapshot(root, &names)?;
     policy::confirm(root, &identity)?;
     let mut rows = Vec::with_capacity(names.len());
     let mut budget = 48000;
-    for (name, (start, end)) in names.iter().zip(ranges) {
+    for (name, start, end) in ranges {
         let data = before[name].as_deref();
         let body = decode(data)?;
         let chunk = if start == 1 && end == u64::MAX {

@@ -7,7 +7,7 @@ pub fn extend(tools: &mut Vec<Value>) {
             "read_files" | "inspect_files" | "search_files" | "edit_snapshot" | "run_short"
             | "start_long" => {
                 t["inputSchema"]["properties"]["focus_reason"] = json!({"type":"string","minLength":3,"maxLength":1024,
-                    "description":"Reason for a necessary repeat or a complete read."});
+                    "description":"Reason for a necessary repeat or complete read. At a budget checkpoint use three fields: gap | action | pass criterion."});
             }
             "plan_tasks" => {
                 let p = &mut t["inputSchema"]["properties"]["tasks"]["items"]["properties"];

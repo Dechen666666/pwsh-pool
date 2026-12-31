@@ -435,7 +435,7 @@ fn decision(mode: &str, event: &Value) -> Result<Value, ()> {
                 msg.push_str("只做分配文件和局部验收，不再委派。")
             }
         }
-        msg.push_str("只补读缺口，验证受影响范围。长测期间只做必要独立工作，否则等原任务。多项验收用 task，收尾 stage=finish 只补阻塞缺口，最终验收真跑，齐备即交付。");
+        msg.push_str("跨文件优先 context_pack 用图谱定位并核原文。只补读缺口，验证受影响范围。预算检查时用 focus_reason 写明缺口 | 动作 | 完成条件。长测期间只做必要独立工作，否则等原任务。多项验收用 task，收尾 stage=finish 只补阻塞缺口，最终验收真跑，齐备即交付。");
         return Ok(json!({"hookEventName":kind,"additionalContext":msg}));
     }
     if kind != "PreToolUse" {

@@ -636,6 +636,9 @@ pub fn lookup(a: &Value, internal: bool) -> Result<Value, String> {
         slot.as_ref().unwrap().clone()
     };
     let mut result = search(&graph, term, scope, limit as usize);
+    if doc["origin"] == "project" {
+        result["origin"] = json!("project");
+    }
     for field in ["root", "input_files", "indexed_files", "partial"] {
         result[field] = doc[field].clone();
     }

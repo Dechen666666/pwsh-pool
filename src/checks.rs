@@ -379,6 +379,8 @@ fn decode(id: &str, b: &Value, mut quota: usize) -> Value {
     }
     let mut row = json!({"job_id":id});
     for k in [
+        "receipt_saved",
+        "recovered",
         "running",
         "queued",
         "queue_position",

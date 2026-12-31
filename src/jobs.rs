@@ -16,12 +16,15 @@ struct Status {
     mode: &'static str,
     admitted: Option<Instant>,
     promoted: bool,
+    saved: Option<bool>,
     interactive: bool,
     exited: bool,
     done: Option<(Instant, i32)>,
     flag: &'static str,
 }
 pub(super) struct Task {
+    id: String,
+    durable: bool,
     started: Instant,
     shell: &'static str,
     heavy: bool,
@@ -137,6 +140,15 @@ impl Task {
         let mut s = lock(&self.status);
         if s.flag.is_empty() {
             s.flag = flag;
+        }
+        if self.durable || s.promoted {
+            let actual = if s.flag.is_empty() { code } else { -1 };
+            s.saved = Some(crate::receipts::save_job(
+                &self.id,
+                actual,
+                s.flag,
+                s.upstream_cut || s.out.cut() || s.err.cut(),
+            ));
         }
         s.done = Some((Instant::now(), code));
         s.active = None;
@@ -359,6 +371,9 @@ impl Task {
             "interactive":s.interactive,"queued":queued,"promoted":s.promoted,"class":if self.heavy{"heavy"}else{"light"},
             "queue_ms":ms(s.admitted.unwrap_or(end).saturating_duration_since(self.started)),
             "elapsed_ms":ms(end.saturating_duration_since(self.started))});
+        if let Some(saved) = s.saved {
+            result["receipt_saved"] = json!(saved);
+        }
         drop(s);
         if queued {
             result["queue_position"] = json!(self.position());
@@ -380,6 +395,8 @@ pub(super) fn submit(
     let key = Uuid::new_v4().simple().to_string();
     let work = capacity::classify(command);
     let task = Arc::new(Task {
+        id: key.clone(),
+        durable: foreground.is_none(),
         started: Instant::now(),
         shell,
         heavy: work.heavy,
@@ -475,8 +492,15 @@ pub(super) fn job(args: &Value) -> Reply {
     let task = lock(&JOBS)
         .iter()
         .find(|(id, _)| id == key)
-        .map(|(_, task)| task.clone())
-        .ok_or("Unknown/expired job or invalid wait_ms")?;
+        .map(|(_, task)| task.clone());
+    let Some(task) = task else {
+        if !cancel && args["action"] != "log" {
+            if let Some(r) = crate::receipts::recover(key) {
+                return Ok(r);
+            }
+        }
+        return Err("Unknown/expired job. Check original effects before retrying.".into());
+    };
     if args["action"] == "log" {
         let s = lock(&task.status);
         let log = match args

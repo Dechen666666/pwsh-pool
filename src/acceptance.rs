@@ -57,7 +57,14 @@ fn requirements(value: &Value) -> Result<&[Value], String> {
 pub(crate) fn invalidate(row: &mut Value) {
     if let Some(fields) = row.as_object_mut() {
         fields.insert("status".into(), json!("unverified"));
-        for key in ["evidence", "implementation", "bindings", "failed_rounds"] {
+        for key in [
+            "evidence",
+            "implementation",
+            "bindings",
+            "failed_rounds",
+            "lease",
+            "previous",
+        ] {
             fields.remove(key);
         }
     }
@@ -70,11 +77,19 @@ fn define(rows: &mut Vec<Value>, data: &Value) -> Result<(), String> {
     }
     for row in definitions {
         let fields = row.as_object().ok_or("Invalid requirement")?;
-        if fields
-            .keys()
-            .any(|s| !matches!(s.as_str(), "id" | "title" | "verify"))
-        {
-            return Err("Define accepts only id, title and optional verify".into());
+        if fields.keys().any(|s| {
+            !matches!(
+                s.as_str(),
+                "id" | "title"
+                    | "verify"
+                    | "depends_on"
+                    | "resources"
+                    | "inputs"
+                    | "artifact"
+                    | "expect"
+            )
+        }) {
+            return Err("Unknown field in locked acceptance criterion".into());
         }
         let id = text(&row["id"], 80)?;
         let title = text(&row["title"], 512)?;
@@ -83,9 +98,21 @@ fn define(rows: &mut Vec<Value>, data: &Value) -> Result<(), String> {
         if let Some(v) = verify {
             next["verify"] = json!(v);
         }
+        crate::flow::definition(row, &mut next)?;
         if let Some(old) = rows.iter_mut().find(|r| r["id"] == id) {
-            if old["title"] != title || old["verify"] != next["verify"] {
-                *old = next;
+            if [
+                "title",
+                "verify",
+                "depends_on",
+                "resources",
+                "inputs",
+                "artifact",
+                "expect",
+            ]
+            .iter()
+            .any(|k| old[*k] != next[*k])
+            {
+                return Err("Locked acceptance criteria cannot be rewritten. Keep the original gap. Use a new task for an explicitly changed scope.".into());
             }
         } else {
             if rows.len() >= 32 {
@@ -112,7 +139,10 @@ pub(crate) fn apply(
         .as_array_mut()
         .ok_or("Invalid requirements")?;
     match action {
-        "define" => define(rows, data)?,
+        "define" => {
+            define(rows, data)?;
+            crate::flow::validate(rows)?;
+        }
         "record" => {
             let id = text(&data["id"], 80)?;
             let status = data["status"]
@@ -133,6 +163,10 @@ pub(crate) fn apply(
                 row["failed_rounds"] = json!(rounds.saturating_add(1));
             } else if matches!(status, "unverified" | "passed") {
                 row.as_object_mut().unwrap().remove("failed_rounds");
+            }
+            if let Some(fields) = row.as_object_mut() {
+                fields.remove("lease");
+                fields.remove("previous");
             }
             row["status"] = json!(status);
             row["evidence"] = json!(evidence);
@@ -249,9 +283,9 @@ mod tests {
             &json!({"requirements":[{"id":"a","title":"真机"}]}),
             json!({}),
         )
-        .unwrap();
-        assert_eq!(summary(&state).unwrap()["counts"]["passed"], 1);
-        assert!(state["requirements"][0].get("implementation").is_none());
+        .unwrap_err();
+        assert_eq!(summary(&state).unwrap()["counts"]["passed"], 2);
+        assert_eq!(state["requirements"][0]["implementation"], "UI L20");
         apply(&mut state, "invalidate", &json!({}), json!({})).unwrap();
         assert_eq!(summary(&state).unwrap()["counts"]["unverified"], 2);
     }

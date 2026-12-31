@@ -60,7 +60,7 @@ impl Bell {
     }
     fn wait(&self) -> bool {
         // SAFETY: never retain the handle beyond this bounded wait.
-        unsafe { WaitForSingleObject(self.ready.as_raw_handle(), 125_000) == WAIT_OBJECT_0 }
+        unsafe { WaitForSingleObject(self.ready.as_raw_handle(), 1_815_000) == WAIT_OBJECT_0 }
     }
 }
 

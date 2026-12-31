@@ -56,7 +56,7 @@ fn timestamp() -> String {
 struct Watch {
     id: String,
     key: String,
-    born: Instant,
+    ended: Option<Instant>,
     created: String,
     updated: String,
     stop: Arc<AtomicBool>,
@@ -74,7 +74,7 @@ impl Watch {
 
     fn wire(&self, creating: bool) -> Value {
         let mut r = json!({"taskId":self.id,"status":"working","statusMessage":self.hint,
-            "createdAt":self.created,"lastUpdatedAt":self.updated,"ttlMs":TTL,"pollIntervalMs":500,
+            "createdAt":self.created,"lastUpdatedAt":self.updated,"ttlMs":if self.active(){2_400_000}else{TTL},"pollIntervalMs":500,
             "resultType":if creating {"task"} else {"complete"}});
         if self.stop.load(Ordering::Acquire) {
             r["status"] = json!("cancelled");
@@ -100,9 +100,13 @@ impl Watch {
 
 static WATCHES: Mutex<Vec<Watch>> = Mutex::new(Vec::new());
 
+fn retained(end: Option<Instant>, now: Instant) -> bool {
+    end.is_none_or(|t| now.saturating_duration_since(t) < Duration::from_millis(TTL))
+}
+
 fn table() -> MutexGuard<'static, Vec<Watch>> {
     let mut rows = WATCHES.lock().unwrap_or_else(|e| e.into_inner());
-    rows.retain(|w| w.born.elapsed() < Duration::from_millis(TTL));
+    rows.retain(|w| retained(w.ended, Instant::now()));
     rows
 }
 
@@ -118,9 +122,9 @@ pub fn control(id: &Value, method: &str, params: &Value) -> bool {
         reply(
             id,
             json!({"resultType":"complete","supportedVersions":[REV,"2025-11-25","2025-06-18","2025-03-26","2024-11-05"],
-            "_meta":{"io.modelcontextprotocol/serverInfo":{"name":"pwsh_pool","version":"8"}},
+            "_meta":{"io.modelcontextprotocol/serverInfo":{"name":"pwsh_pool","version":"12"}},
             "capabilities":{"tools":{"listChanged":false},"extensions":{(CAP):{}}},
-            "instructions":"Start long checks once. Pending wait calls run in background. Check verification.missing and verification.next before waiting. Only do independent required work that leaves test inputs unchanged. Otherwise await notification. Use task stage=finish to focus on remaining acceptance gaps. Process failures first, then collect only pending_job_ids. Never infer success from background acceptance."}),
+            "instructions":"Define locked task criteria first. Use closeout.ready_parallel with run_batch task_id, revision, ids for disjoint checks and candidate packages. Never downgrade failed goals. Start long checks once. Pending waits run in background. Check verification.missing and verification.next before waiting. Only do independent required work that leaves test inputs unchanged. Otherwise await notification. Use task stage=finish to focus on remaining acceptance gaps. Process failures first, then collect only pending_job_ids. Never infer success from background acceptance."}),
         );
         return true;
     }
@@ -141,6 +145,7 @@ pub fn control(id: &Value, method: &str, params: &Value) -> bool {
         "tasks/cancel" => {
             if w.active() {
                 w.stop.store(true, Ordering::Release);
+                w.ended = Some(Instant::now());
                 w.updated = timestamp();
                 shell::wake_waiters();
             }
@@ -203,6 +208,10 @@ fn classify(tool: &str, body: &mut Value) -> bool {
 
 fn snapshot(tool: &str, a: &Value) -> (Value, bool, bool) {
     let mut req = a.clone();
+    if let Some(o) = req.as_object_mut() {
+        o.remove("auto_renew");
+        o.remove("background");
+    }
     req["wait_ms"] = json!(0);
     let (mut body, failed) = runtime::execute(tool, &req);
     let pending = classify(tool, &mut body);
@@ -274,8 +283,38 @@ fn work(tool: &str, a: &Value, stop: &Arc<AtomicBool>) -> (Value, bool) {
             .collect()
     };
     let start = Instant::now();
-    shell::wait_any(&ids, limit, stop);
-    let (mut body, failed, pending) = snapshot(tool, a);
+    let renew = a["auto_renew"]
+        .as_bool()
+        .unwrap_or(limit >= Duration::from_secs(120));
+    let ceiling = if renew {
+        Duration::from_secs(1800)
+    } else {
+        limit
+    };
+    let mut renewals = 0;
+    let mut body;
+    let mut failed;
+    let mut pending;
+    loop {
+        let left = ceiling.saturating_sub(start.elapsed());
+        let slice = if renewals == 0 {
+            limit
+        } else {
+            Duration::from_secs(120)
+        };
+        shell::wait_any(&ids, left.min(slice), stop);
+        (body, failed, pending) = snapshot(tool, a);
+        if !renew
+            || !pending
+            || failed
+            || stop.load(Ordering::Acquire)
+            || start.elapsed() >= ceiling
+        {
+            break;
+        }
+        renewals += 1;
+    }
+    body["renewals"] = json!(renewals);
     if tool == "collect_jobs" {
         body["elapsed_ms"] = json!(start.elapsed().as_millis());
     }
@@ -292,6 +331,7 @@ fn work(tool: &str, a: &Value, stop: &Arc<AtomicBool>) -> (Value, bool) {
 fn finish(id: &str, result: (Value, bool)) {
     if let Some(w) = table().iter_mut().find(|w| w.id == id && w.active()) {
         w.updated = timestamp();
+        w.ended = Some(Instant::now());
         w.result = Some(result);
         if let Some(b) = &w.bell {
             b.ring();
@@ -308,7 +348,8 @@ pub fn submit(tool: &str, a: &Value, native: bool) -> Value {
         if let Some(id) = a["job_id"].as_str().filter(|s| s.starts_with("wait-")) {
             let mut rows = table();
             let Some(w) = rows.iter_mut().find(|w| !w.native && w.id == id) else {
-                return rejected("Unknown or expired wait_id");
+                drop(rows);
+                return crate::receipts::recover(id).map(|r|content(r,false)).unwrap_or_else(||rejected("Unknown or expired wait_id. Check original job IDs before resubmitting."));
             };
             return if let Some((body, failed)) = &w.result {
                 w.notified = true;
@@ -360,12 +401,12 @@ pub fn submit(tool: &str, a: &Value, native: bool) -> Value {
     let watch = Watch {
         id: id.clone(),
         key,
-        born: Instant::now(),
+        ended: None,
         updated: created.clone(),
         created,
         native,
         stop: stop.clone(),
-        bell: if native {
+        bell: if native || !enabled() {
             None
         } else {
             crate::bell::Bell::new(&id, true)
@@ -380,6 +421,7 @@ pub fn submit(tool: &str, a: &Value, native: bool) -> Value {
         content(watch.pending(false), false)
     };
     rows.push(watch);
+    crate::receipts::save_wait(&id, a);
     let name = tool.to_owned();
     let args = a.clone();
     if std::thread::Builder::new()
@@ -425,6 +467,15 @@ pub fn remind(body: &mut Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retention_begins_at_completion() {
+        let now = Instant::now();
+        let end = now + Duration::from_secs(1200);
+        assert!(retained(None, end));
+        assert!(retained(Some(end), end + Duration::from_secs(599)));
+        assert!(!retained(Some(end), end + Duration::from_secs(600)));
+    }
 
     #[test]
     fn extension_only_per_request() {

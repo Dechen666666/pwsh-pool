@@ -151,7 +151,7 @@ fn scope(root: &Path, task_id: &str) -> [u8; 32] {
     Sha256::digest(format!("{workspace}\0{task_id}")).into()
 }
 
-fn relative(name: &str) -> Res<String> {
+pub(crate) fn relative(name: &str) -> Res<String> {
     let name = name.replace('\\', "/");
     let normalized = name.trim_end_matches('/');
     if name.chars().count() > 360
@@ -183,16 +183,16 @@ fn relative(name: &str) -> Res<String> {
         .and_then(|s| s.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
-    if !"py ts tsx js jsx mjs c cpp h hpp rs gd godot gdshader tscn tres kt java md cs go css html"
+    if !"py ts tsx js jsx mjs c cpp h hpp rs gd godot gdshader tscn tres kt java md cs go css html ps1 zip exe pck apk msi aab tar gz wasm"
         .split_ascii_whitespace()
         .any(|ext| ext == extension)
     {
-        return Err("Bind only source, scene or documentation paths".into());
+        return Err("Expected source, scene, documentation or package path".into());
     }
     Ok(normalized.to_owned())
 }
 
-fn fingerprint(root: &Path, name: &str) -> Res<String> {
+pub(crate) fn fingerprint(root: &Path, name: &str) -> Res<String> {
     let path = root.join(relative(name)?);
     for dir in path.ancestors().skip(1).take_while(|dir| *dir != root) {
         check_dir(dir)?;
@@ -268,6 +268,7 @@ fn refresh(root: &Path, state: &mut Value) -> Res<Vec<Value>> {
         .as_array_mut()
         .ok_or(DB_ERROR)?
         .retain(|item| !changed(root, item));
+    crate::flow::cascade(state, &mut stale);
     Ok(stale)
 }
 
@@ -276,6 +277,8 @@ fn public_state(mut state: Value) -> Res<Value> {
         if let Some(items) = state.get_mut(key) {
             for item in items.as_array_mut().ok_or(DB_ERROR)? {
                 let fields = item.as_object_mut().ok_or(DB_ERROR)?;
+                fields.remove("lease");
+                fields.remove("previous");
                 let paths: Vec<_> = fields
                     .remove("bindings")
                     .and_then(|v| v.as_object().map(|b| b.keys().cloned().collect()))
@@ -332,6 +335,7 @@ fn request(a: &Value) -> Res<(&str, &str, &str)> {
     let extra: &[&str] = match action {
         "get" => &[],
         "define" => &["requirements"],
+        "begin" => &["ids"],
         "record" => &["id", "status", "evidence", "paths"],
         "invalidate" => &["ids"],
         "assign" => &["id", "owner"],
@@ -367,7 +371,7 @@ fn request(a: &Value) -> Res<(&str, &str, &str)> {
     Ok((action, task, stage))
 }
 
-fn open_database(path: &Path, create: bool) -> Res<Option<Connection>> {
+pub(crate) fn open_database(path: &Path, create: bool) -> Res<Option<Connection>> {
     let parent = path.parent().ok_or(DB_ERROR)?;
     if create {
         fs::create_dir_all(parent).map_err(|_| DB_ERROR)?;
@@ -451,6 +455,7 @@ fn report(action: &str, stage: &str, revision: i64, state: Value, stale: Vec<Val
     result["evidence_basis"] = json!(
         "Reported by caller. Bound paths use file metadata. Invalidate after environment changes."
     );
+    crate::flow::report(&state, &mut result, action);
     if action == "get" {
         result["state"] = public_state(state)?;
     }
@@ -506,9 +511,18 @@ fn transact(
     if action != "get" && a["revision"].as_i64() != Some(revision) {
         return Err(CONFLICT.into());
     }
-    let stale = refresh(root, &mut state)?;
+    let mut stale = refresh(root, &mut state)?;
     if action != "get" {
-        update(&mut state, action, a, bindings(root, a)?)?;
+        let mut bound = bindings(root, a)?;
+        if action == "begin" {
+            crate::flow::begin(root, &mut state, a)?;
+        } else {
+            if action == "record" {
+                crate::flow::record(root, &state, a, &mut bound)?;
+            }
+            update(&mut state, action, a, bound)?;
+        }
+        crate::flow::cascade(&mut state, &mut stale);
         let raw = encode(&state)?;
         if revision == 0
             && tx

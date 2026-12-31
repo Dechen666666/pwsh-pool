@@ -2,33 +2,53 @@
 use crate::files::{excluded, invalid, local_root};
 use crate::pipeline::{fields, number};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{
-    io,
+    fs::OpenOptions,
+    io::{self, Read},
     os::windows::{
-        fs::MetadataExt,
+        fs::{MetadataExt, OpenOptionsExt},
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
     },
-    path::PathBuf,
+    path::{Path, PathBuf},
     thread,
     time::{Duration, Instant},
 };
 use windows_sys::Win32::{
     Foundation::{ERROR_INVALID_PARAMETER, WAIT_OBJECT_0, WAIT_TIMEOUT},
-    Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT,
+    Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
+        FILE_SHARE_READ,
+    },
     System::Threading::{OpenProcess, WaitForSingleObject},
 };
 
 type Res<T> = Result<T, String>;
 
+#[derive(PartialEq)]
+struct Sample {
+    size: u64,
+    modified: std::time::SystemTime,
+    token: Option<String>,
+}
+
 struct FileWatch {
     root: PathBuf,
     name: String,
-    last: Option<(u64, std::time::SystemTime, Instant)>,
+    prefix: String,
+    baseline: bool,
+    changed_from: Option<String>,
+    nonempty: bool,
+    last: Option<(Sample, Instant)>,
+}
+
+fn transient(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::NotFound || matches!(e.raw_os_error(), Some(32 | 33))
 }
 
 impl FileWatch {
-    fn new(cwd: &Value, file: &Value) -> Res<Self> {
-        let name = file
+    fn new(args: &Value) -> Res<Self> {
+        let name = args["file"]
             .as_str()
             .ok_or("Expected a file name")?
             .replace('\\', "/");
@@ -39,32 +59,113 @@ impl FileWatch {
         {
             return Err("Expected a safe relative file path".into());
         }
-        let root = local_root(cwd.as_str().ok_or("Missing cwd for file")?)?;
+        let root = local_root(args["cwd"].as_str().ok_or("Missing cwd for file")?)?;
+        let path = root.join(&name);
+        let key = format!("{:x}", Sha256::digest(path.to_string_lossy().as_bytes()));
+        let prefix = format!("f1:{:.16}:", key);
+        let changed_from = args
+            .get("changed_from")
+            .map(|value| {
+                let token = value.as_str().ok_or("Expected file_token")?;
+                let digest = token.strip_prefix(&prefix).ok_or("Wrong file_token path")?;
+                if digest != "missing"
+                    && (digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()))
+                {
+                    return Err("Invalid file_token");
+                }
+                Ok(token.to_ascii_lowercase())
+            })
+            .transpose()?;
+        let flag = |key: &str| match args.get(key) {
+            Some(value) => value.as_bool().ok_or("Expected a boolean file option"),
+            None => Ok(false),
+        };
         Ok(Self {
             root,
             name,
+            prefix,
+            baseline: flag("file_baseline")?,
+            changed_from,
+            nonempty: flag("nonempty")?,
             last: None,
         })
     }
 
-    fn present(&mut self, newer: Option<u64>, stable: Duration) -> Res<bool> {
+    // Verify the actual handle before reading. Keep ordinary file waits metadata-only.
+    fn digest(&self, path: &Path, size: u64, deadline: Option<Instant>) -> Res<Option<String>> {
+        const LIMIT: u64 = 64 * 1024 * 1024;
+        if size > LIMIT {
+            return Err("Content comparison limited to 64 MiB".into());
+        }
+        let mut file = match OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+        {
+            Ok(f) => f,
+            Err(e) if transient(&e) => return Ok(None),
+            Err(e) => return Err(e.to_string()),
+        };
+        let stamp = crate::transaction::read_stamp(&file, path)?;
+        let mut hash = Sha256::new();
+        let mut buf = [0; 32768];
+        let mut n = 0;
+        loop {
+            if deadline.is_some_and(|end| Instant::now() >= end)
+                || crate::background::interrupt() == Some(true)
+            {
+                return Ok(None);
+            }
+            let len = match file.read(&mut buf) {
+                Ok(0) => break,
+                Ok(len) => len,
+                Err(e) if transient(&e) => return Ok(None),
+                Err(e) => return Err(e.to_string()),
+            };
+            n += len as u64;
+            if n > size {
+                return Ok(None);
+            }
+            hash.update(&buf[..len]);
+        }
+        // Only probe sharing at the end so hashing never holds up the producer.
+        // A still-open writer or an atomic replacement invalidates this observation.
+        let probe = match OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+        {
+            Ok(f) => f,
+            Err(e) if transient(&e) => return Ok(None),
+            Err(e) => return Err(e.to_string()),
+        };
+        if n != size || crate::transaction::read_stamp(&probe, path)? != stamp {
+            return Ok(None);
+        }
+        Ok(Some(format!("{}{:x}", self.prefix, hash.finalize())))
+    }
+
+    fn sample(&self, newer: Option<u64>, deadline: Option<Instant>) -> Res<Option<Sample>> {
         let mut path = self.root.clone();
-        // Missing components may appear as junctions between checks. Never read file contents.
+        // Recheck all components on each observation, including short aliases.
         let mut parts = self.name.split('/').peekable();
         while let Some(part) = parts.next() {
             path.push(part);
             let meta = match path.symlink_metadata() {
                 Ok(meta) => meta,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    self.last = None;
-                    return Ok(false);
-                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(e) if !self.baseline && transient(&e) => return Ok(None),
                 Err(e) => return Err(e.to_string()),
             };
             if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
                 return Err("No links or junctions".into());
             }
-            let real = path.canonicalize().map_err(|e| e.to_string())?;
+            let real = match path.canonicalize() {
+                Ok(real) => real,
+                Err(e) if !self.baseline && transient(&e) => return Ok(None),
+                Err(e) => return Err(e.to_string()),
+            };
             let rel = real.strip_prefix(&self.root).map_err(|_| "Outside cwd")?;
             if crate::files::memory_protected(&real)
                 || rel.iter().any(|p| excluded(&p.to_string_lossy(), false))
@@ -72,8 +173,12 @@ impl FileWatch {
                 return Err("Excluded path".into());
             }
             if parts.peek().is_none() {
+                if !meta.is_file() && (self.baseline || self.changed_from.is_some()) {
+                    return Err("Expected a regular file".into());
+                }
                 let modified = meta.modified().map_err(|e| e.to_string())?;
                 if !meta.is_file()
+                    || (self.nonempty && meta.len() == 0)
                     || newer.is_some_and(|ms| {
                         modified
                             .duration_since(std::time::UNIX_EPOCH)
@@ -82,22 +187,69 @@ impl FileWatch {
                             <= ms as u128
                     })
                 {
-                    self.last = None;
-                    return Ok(false);
+                    return Ok(None);
                 }
-                if let Some((size, stamp, since)) = self.last {
-                    if size == meta.len() && stamp == modified {
-                        return Ok(since.elapsed() >= stable);
+                let token = if self.baseline || self.changed_from.is_some() {
+                    let Some(value) = self.digest(&real, meta.len(), deadline)? else {
+                        if self.baseline {
+                            return Err("File busy or changed during baseline".into());
+                        }
+                        return Ok(None);
+                    };
+                    if self.changed_from.as_ref() == Some(&value) {
+                        return Ok(None);
                     }
-                }
-                self.last = Some((meta.len(), modified, Instant::now()));
-                return Ok(stable.is_zero());
+                    Some(value)
+                } else {
+                    None
+                };
+                return Ok(Some(Sample {
+                    size: meta.len(),
+                    modified,
+                    token,
+                }));
             }
             if !meta.is_dir() {
                 return Err("Expected a directory in file path".into());
             }
         }
-        Ok(false)
+        Ok(None)
+    }
+
+    fn poll(
+        &mut self,
+        newer: Option<u64>,
+        stable: Duration,
+        deadline: Option<Instant>,
+    ) -> Res<Option<Value>> {
+        let sample = self.sample(newer, deadline)?;
+        if self.baseline {
+            let exists = sample.is_some();
+            let token = sample
+                .and_then(|s| s.token)
+                .unwrap_or_else(|| format!("{}missing", self.prefix));
+            return Ok(Some(json!({"event":"file_baseline","file":self.name,
+                "exists":exists,"file_token":token})));
+        }
+        let Some(sample) = sample else {
+            self.last = None;
+            return Ok(None);
+        };
+        let now = Instant::now();
+        if self.last.as_ref().is_none_or(|(s, _)| *s != sample) {
+            self.last = Some((sample, now));
+        }
+        let (current, since) = self.last.as_ref().unwrap();
+        if now.duration_since(*since) < stable || deadline.is_some_and(|end| *since + stable > end)
+        {
+            return Ok(None);
+        }
+        let mut event = json!({"event":"file","file":self.name});
+        if let Some(token) = &current.token {
+            event["file_token"] = json!(token);
+            event["size"] = json!(current.size);
+        }
+        Ok(Some(event))
     }
 }
 
@@ -213,12 +365,38 @@ fn wait(args: &Value, mut call: impl FnMut(&Value) -> Res<Value>) -> Res<Value> 
             "wait_ms",
             "newer_than_ms",
             "stable_ms",
+            "file_baseline",
+            "changed_from",
+            "nonempty",
         ],
     )?;
     if args.get("file").is_none()
-        && (args.get("newer_than_ms").is_some() || args.get("stable_ms").is_some())
+        && [
+            "newer_than_ms",
+            "stable_ms",
+            "file_baseline",
+            "changed_from",
+            "nonempty",
+        ]
+        .iter()
+        .any(|key| args.get(*key).is_some())
     {
         return Err("File conditions require file".into());
+    }
+    if args["file_baseline"] == true
+        && [
+            "job_id",
+            "log",
+            "pid",
+            "newer_than_ms",
+            "stable_ms",
+            "changed_from",
+            "nonempty",
+        ]
+        .iter()
+        .any(|key| args.get(*key).is_some())
+    {
+        return Err("Capture file_baseline separately from wait conditions".into());
     }
     let newer = args
         .get("newer_than_ms")
@@ -228,10 +406,7 @@ fn wait(args: &Value, mut call: impl FnMut(&Value) -> Res<Value>) -> Res<Value> 
     let ms = number(args.get("wait_ms"), 10_000, 0, 120_000)?;
     let deadline = start + Duration::from_millis(ms as u64);
     let job = args.get("job_id").map(job_id).transpose()?;
-    let mut file = args
-        .get("file")
-        .map(|f| FileWatch::new(&args["cwd"], f))
-        .transpose()?;
+    let mut file = args.get("file").map(|_| FileWatch::new(args)).transpose()?;
     let mut log = args.get("log").map(LogWatch::new).transpose()?;
     let process = args.get("pid").map(Process::new).transpose()?;
     if job.is_none() && file.is_none() && log.is_none() && process.is_none() {
@@ -266,8 +441,9 @@ fn wait(args: &Value, mut call: impl FnMut(&Value) -> Res<Value>) -> Res<Value> 
             }
         }
         if let Some(file) = &mut file {
-            if file.present(newer, stable)? {
-                break json!({"event":"file","file":file.name});
+            let limit = (ms > 0 && !file.baseline).then_some(deadline);
+            if let Some(hit) = file.poll(newer, stable, limit)? {
+                break hit;
             }
         }
         if let Some(log) = &mut log {
@@ -292,7 +468,7 @@ fn wait(args: &Value, mut call: impl FnMut(&Value) -> Res<Value>) -> Res<Value> 
         // Block once per cycle. With a single waitable object no polling is needed
 
         let mut poll = Duration::from_millis(125);
-        if let Some((_, _, since)) = file.as_ref().and_then(|f| f.last) {
+        if let Some((_, since)) = file.as_ref().and_then(|f| f.last.as_ref()) {
             poll = poll.min(stable.saturating_sub(since.elapsed()));
         }
         if job.is_some() {

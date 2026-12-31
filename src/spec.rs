@@ -21,6 +21,13 @@ pub fn extend(tools: &mut Vec<Value>) {
             _ => (),
         }
     }
+    for t in tools.iter_mut() {
+        if matches!(t["name"].as_str(), Some("start_long" | "run_short")) {
+            let p = &mut t["inputSchema"]["properties"];
+            p["heavy"] = json!({"type":"boolean","description":"Request admission as heavy work. Cannot override automatic detection."});
+            p["memory_mb"] = json!({"type":"integer","minimum":1,"maximum":65536,"description":"Estimated peak memory demand in MiB."});
+        }
+    }
     let short = tools.iter().find(|t| t["name"] == "run_short").unwrap();
     let fields = &short["inputSchema"]["properties"];
     let item = json!({
@@ -28,6 +35,7 @@ pub fn extend(tools: &mut Vec<Value>) {
         "properties":{
             "command":{"type":"string","minLength":1,"maxLength":16000},
             "shell":fields["shell"],
+            "heavy":fields["heavy"],"memory_mb":fields["memory_mb"],
             "focus_reason":fields["focus_reason"],
             "timeout_ms":{"anyOf":[{"type":"integer","minimum":100,"maximum":10000},{"type":"null"}]}
         }
@@ -53,6 +61,7 @@ pub fn extend(tools: &mut Vec<Value>) {
     tools.push(json!({"name":"wait_for","description":"Wait until any job ends, file appears, job log contains literal text, or process exits. One shared deadline (default 10s).",
         "inputSchema":{"type":"object","additionalProperties":false,"properties":{
         "cwd":{"type":"string"},"file":{"type":"string","minLength":1,"maxLength":360,"description":"Relative to cwd."},
+        "file_baseline":{"type":"boolean"},"changed_from":{"type":"string","minLength":1,"maxLength":128},"nonempty":{"type":"boolean"},
         "newer_than_ms":{"type":"integer","minimum":0,"description":"Require file mtime after Unix timestamp in milliseconds."},
         "stable_ms":{"type":"integer","minimum":0,"maximum":120000,"description":"Require unchanged size and mtime for this interval."},
         "pid":{"type":"integer","minimum":1,"maximum":4294967295u64},

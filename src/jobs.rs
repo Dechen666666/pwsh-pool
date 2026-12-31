@@ -3,6 +3,7 @@
 use super::*;
 use crate::{capacity, logbook::Log, quick_git};
 const MAX_JOBS: usize = 64;
+const MEMORY_WAIT: Duration = Duration::from_secs(120);
 static JOBS: Mutex<VecDeque<(String, Arc<Task>)>> = Mutex::new(VecDeque::new());
 static CHANGED: Condvar = Condvar::new();
 
@@ -21,10 +22,15 @@ struct Status {
     exited: bool,
     done: Option<(Instant, i32)>,
     flag: &'static str,
+    queue_reason: &'static str,
+    memory: Option<capacity::Memory>,
+    reserved_slots: usize,
 }
 pub(super) struct Task {
     id: String,
     durable: bool,
+    completion: Option<crate::bell::Bell>,
+    memory_mb: Option<u64>,
     started: Instant,
     shell: &'static str,
     heavy: bool,
@@ -56,6 +62,7 @@ impl Task {
     }
     fn admit(&self) -> Result<capacity::Permit, String> {
         let mut jobs = lock(&JOBS);
+        let mut blocked_since = None;
         loop {
             if STOPPING.load(Ordering::Acquire) || lock(&self.status).flag == "cancel" {
                 return Err("Cancelled".into());
@@ -75,27 +82,62 @@ impl Task {
                 }
                 if s.admitted.is_some() {
                     active += 1
-                } else if before && t.heavy == self.heavy && t.resource == self.resource {
+                } else if before
+                    && t.heavy == self.heavy
+                    && t.resource == self.resource
+                    && !self.can_bypass(t, &s)
+                {
                     ahead = true
                 }
             }
-            if active < crate::installation::get().local && !ahead {
-                if let Some(p) =
-                    capacity::try_acquire(self.heavy, interactive, self.resource.as_deref())?
-                {
-                    let mut s = lock(&self.status);
-                    if s.flag == "cancel" || STOPPING.load(Ordering::Acquire) {
-                        return Err("Cancelled".into());
+            let mut reason = if ahead {
+                "fifo"
+            } else if active >= crate::installation::get().local {
+                "local_limit"
+            } else {
+                "global_slot_or_workspace"
+            };
+            if !ahead && active < crate::installation::get().local {
+                let memory = self.memory_mb.map(capacity::Memory::sample).transpose()?;
+                let slots = match memory {
+                    Some(m) => m.slots(crate::installation::get().heavy),
+                    None => Some(1),
+                };
+                lock(&self.status).memory = memory;
+                if let Some(n) = slots {
+                    if let Some(p) =
+                        capacity::try_acquire(self.heavy, interactive, self.resource.as_deref(), n)?
+                    {
+                        let mut s = lock(&self.status);
+                        if s.flag == "cancel" || STOPPING.load(Ordering::Acquire) {
+                            return Err("Cancelled".into());
+                        }
+                        s.admitted = Some(Instant::now());
+                        s.reserved_slots = n;
+                        return Ok(p);
                     }
-                    s.admitted = Some(Instant::now());
-                    return Ok(p);
+                } else {
+                    reason = "memory_pressure";
                 }
+            }
+            lock(&self.status).queue_reason = reason;
+            if reason == "memory_pressure" {
+                if blocked_since.get_or_insert_with(Instant::now).elapsed() >= MEMORY_WAIT {
+                    return Err("Memory pressure persisted for 120s; command was not started. Review memory and requested_mb before retrying.".into());
+                }
+            } else {
+                blocked_since = None;
             }
             jobs = CHANGED
                 .wait_timeout(jobs, Duration::from_millis(75))
                 .unwrap_or_else(|e| e.into_inner())
                 .0;
         }
+    }
+    // A command that cannot fit in memory must not deadlock a smaller
+    // command in the same lane. Keep FIFO when requests are equal.
+    fn can_bypass(&self, other: &Task, status: &Status) -> bool {
+        status.queue_reason == "memory_pressure" && self.memory_mb < other.memory_mb
     }
     fn position(&self) -> usize {
         let jobs = lock(&JOBS);
@@ -111,6 +153,7 @@ impl Task {
                 && s.interactive == interactive
                 && s.admitted.is_none()
                 && s.done.is_none()
+                && !self.can_bypass(t, &s)
             {
                 pos += 1;
             }
@@ -137,6 +180,7 @@ impl Task {
     }
 
     fn finish(&self, code: i32, flag: &'static str) {
+        crate::flow::completed(&self.id);
         let mut s = lock(&self.status);
         if s.flag.is_empty() {
             s.flag = flag;
@@ -153,6 +197,10 @@ impl Task {
         s.done = Some((Instant::now(), code));
         s.active = None;
         self.changed.notify_all();
+        drop(s);
+        if let Some(bell) = &self.completion {
+            bell.ring();
+        }
     }
 
     fn drive(&self, mut proc: Process, data: &[u8], deadline: Instant) {
@@ -371,6 +419,19 @@ impl Task {
             "interactive":s.interactive,"queued":queued,"promoted":s.promoted,"class":if self.heavy{"heavy"}else{"light"},
             "queue_ms":ms(s.admitted.unwrap_or(end).saturating_duration_since(self.started)),
             "elapsed_ms":ms(end.saturating_duration_since(self.started))});
+        if let Some(m) = s.memory {
+            result["memory"] = m.report();
+        }
+        if self.heavy && s.reserved_slots > 0 {
+            result["reserved_slots"] = json!(s.reserved_slots);
+        }
+        if queued {
+            result["queue_reason"] = json!(if s.queue_reason.is_empty() {
+                "admission_pending"
+            } else {
+                s.queue_reason
+            });
+        }
         if let Some(saved) = s.saved {
             result["receipt_saved"] = json!(saved);
         }
@@ -391,11 +452,21 @@ pub(super) fn submit(
     command: &str,
     limit: Duration,
     foreground: Option<Duration>,
+    args: &Value,
 ) -> Reply {
     let key = Uuid::new_v4().simple().to_string();
-    let work = capacity::classify(command);
+    let mut work = capacity::classify(command);
+    let requested = args
+        .get("memory_mb")
+        .map(|_| arg_num(args, "memory_mb", 0, 1, 65536))
+        .transpose()?;
+    work.heavy |= args["heavy"] == true || requested.is_some();
     let task = Arc::new(Task {
         id: key.clone(),
+        completion: crate::bell::Bell::new(&key, true),
+        memory_mb: work
+            .heavy
+            .then(|| requested.unwrap_or(if work.cad { 1536 } else { 256 })),
         durable: foreground.is_none(),
         started: Instant::now(),
         shell,

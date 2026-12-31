@@ -53,7 +53,19 @@ fn timestamp() -> String {
     )
 }
 
+pub fn owner(meta: &Value) -> Option<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    let agent = meta["agentId"]
+        .as_str()
+        .or_else(|| meta["agent_id"].as_str())?;
+    if agent.is_empty() || agent.len() > 128 {
+        return None;
+    }
+    Some(Sha256::digest(json!([meta["sessionId"], meta["session_id"], agent]).to_string()).into())
+}
+
 struct Watch {
+    owner: Option<[u8; 32]>,
     id: String,
     key: String,
     ended: Option<Instant>,
@@ -94,7 +106,7 @@ impl Watch {
     fn pending(&self, duplicate: bool) -> Value {
         json!({"background":true,"running":true,"verified":false,
             "wait_id":self.id,"duplicate":duplicate,"completion_hook":self.bell.is_some(),
-            "wait_hint":self.hint,"retrieve":"wait op=job, job_id=wait_id. Do not resubmit the original work."})
+            "wait_hint":self.hint,"retrieve":"wait op=job job_id=wait_id. Set wait_ms=120000 to join once after independent work. Do not resubmit."})
     }
 }
 
@@ -122,7 +134,7 @@ pub fn control(id: &Value, method: &str, params: &Value) -> bool {
         reply(
             id,
             json!({"resultType":"complete","supportedVersions":[REV,"2025-11-25","2025-06-18","2025-03-26","2024-11-05"],
-            "_meta":{"io.modelcontextprotocol/serverInfo":{"name":"pwsh_pool","version":"12"}},
+            "_meta":{"io.modelcontextprotocol/serverInfo":{"name":"pwsh_pool","version":"13"}},
             "capabilities":{"tools":{"listChanged":false},"extensions":{(CAP):{}}},
             "instructions":"Define locked task criteria first. Use closeout.ready_parallel with run_batch task_id, revision, ids for disjoint checks and candidate packages. Never downgrade failed goals. Start long checks once. Pending waits run in background. Check verification.missing and verification.next before waiting. Only do independent required work that leaves test inputs unchanged. Otherwise await notification. Use task stage=finish to focus on remaining acceptance gaps. Process failures first, then collect only pending_job_ids. Never infer success from background acceptance."}),
         );
@@ -343,9 +355,21 @@ fn rejected(msg: &str) -> Value {
     content(json!({"ok":false,"executed":false,"error":msg}), true)
 }
 
-pub fn submit(tool: &str, a: &Value, native: bool) -> Value {
+pub fn submit(tool: &str, a: &Value, native: bool, owner: Option<[u8; 32]>) -> Value {
     if tool == "job" && a["action"] != "log" {
         if let Some(id) = a["job_id"].as_str().filter(|s| s.starts_with("wait-")) {
+            // A worker with nothing else to do may join its original ticket once.
+            // Never hold WATCHES while the completion callback needs it.
+            let ms = a["wait_ms"].as_u64().unwrap_or_default().min(120_000);
+            if ms > 0
+                && table()
+                    .iter()
+                    .any(|w| !w.native && w.id == id && w.active())
+            {
+                if let Some(bell) = crate::bell::Bell::new(id, false) {
+                    crate::bell::wait_any(&[&bell], ms as u32);
+                }
+            }
             let mut rows = table();
             let Some(w) = rows.iter_mut().find(|w| !w.native && w.id == id) else {
                 drop(rows);
@@ -381,7 +405,7 @@ pub fn submit(tool: &str, a: &Value, native: bool) -> Value {
         ids.sort_by(|x, y| x.as_str().cmp(&y.as_str()));
     }
     normalized["wait_ms"] = json!(ms);
-    let key = json!([native, tool, normalized]).to_string();
+    let key = json!([owner, native, tool, normalized]).to_string();
     let mut rows = table();
     if let Some(w) = rows.iter().find(|w| w.active() && w.key == key) {
         return if native {
@@ -399,6 +423,7 @@ pub fn submit(tool: &str, a: &Value, native: bool) -> Value {
     let stop = Arc::new(AtomicBool::new(false));
     let created = timestamp();
     let watch = Watch {
+        owner,
         id: id.clone(),
         key,
         ended: None,
@@ -406,7 +431,7 @@ pub fn submit(tool: &str, a: &Value, native: bool) -> Value {
         created,
         native,
         stop: stop.clone(),
-        bell: if native || !enabled() {
+        bell: if native {
             None
         } else {
             crate::bell::Bell::new(&id, true)
@@ -439,14 +464,15 @@ pub fn submit(tool: &str, a: &Value, native: bool) -> Value {
     answer
 }
 
-pub fn remind(body: &mut Value) {
+pub fn remind(body: &mut Value, owner: Option<[u8; 32]>) {
+    // The caller limits unscoped retrieval to an explicit legacy stats request.
     if !body.is_object() {
         return;
     }
     let mut rows = table();
     let mut ready: Vec<_> = rows
         .iter_mut()
-        .filter(|r| !r.native && !r.notified && r.result.is_some())
+        .filter(|r| r.owner == owner && !r.native && !r.notified && r.result.is_some())
         .collect();
     ready.sort_by_key(|w| {
         let (b, failed) = w.result.as_ref().unwrap();
